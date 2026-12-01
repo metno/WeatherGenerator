@@ -771,6 +771,20 @@ class LossPhysical(LossModuleBase):
                                             v if not is_spoof and bool(torch.isfinite(v))
                                             else torch.nan
                                         )
+                            elif stream_info.get("template_path", ""):
+                                # The energy loss returned early on THIS rank only (e.g. a
+                                # spoofed window whose points lie outside the template:
+                                # "no template cell near any data point"). The keys must
+                                # still exist, as NaN: prepare_losses_for_logging() runs
+                                # one all_reduce per key, and a rank with fewer keys runs
+                                # ahead into the next step -> deadlock (p01 c0zh26en,
+                                # k5dl97ka). Streams without a template never get these
+                                # keys, on any rank.
+                                for _lvl in range(int(_ov.get("num_levels", 3))):
+                                    _key = f"{loss_fct_name}_log10ratio_L{_lvl}"
+                                    losses_all[stream_name][str(timestep_idx)][_key] = {
+                                        ch_n: torch.nan for ch_n in target_channels
+                                    }
 
                         # Update EMA for dynamic loss if enabled
                         if (

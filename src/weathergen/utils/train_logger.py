@@ -290,18 +290,65 @@ def prepare_losses_for_logging(
     losses_all = defaultdict(list)
     stddev_all = defaultdict(list)
 
-    for d in losses_unweighted_hist:
-        for key, value in flatten_dict(d).items():
-            value = torch.tensor(value, device="cuda") if type(value) is float else value
+    # One all_reduce per key: every rank must reduce the SAME keys in the SAME order, or a
+    # rank with fewer keys runs ahead into the next step and training deadlocks. The keys
+    # are therefore agreed across ranks first; a key missing on a rank (or None) is reduced
+    # as NaN there.
+    flat_losses = sync_keys_across_ranks([flatten_dict(d) for d in losses_unweighted_hist])
+    for flat in flat_losses:
+        for key, value in flat.items():
+            value = _as_tensor(value)
             losses_all[key].append(ddp_average(value).item())
 
-    for d in stddev_unweighted_hist:
-        for key, value in flatten_dict(d).items():
-            # `is not None` rather than truthiness: a spread of exactly 0.0 (collapsed
-            # ensemble) must still be reduced, otherwise this rank skips a collective
-            # the other ranks run and DDP deadlocks
-            if value is not None:
-                value = value if torch.is_tensor(value) else torch.tensor(value, device="cuda")
-                stddev_all[key].append(ddp_average(value).item())
+    flat_stddev = sync_keys_across_ranks([flatten_dict(d) for d in stddev_unweighted_hist])
+    for flat in flat_stddev:
+        for key, value in flat.items():
+            # every rank reduces every key (None -> NaN); as before, a spread that is
+            # undefined (NaN after the reduction) is not logged
+            reduced = ddp_average(_as_tensor(value)).item()
+            if not math.isnan(reduced):
+                stddev_all[key].append(reduced)
 
     return real_loss, losses_all, stddev_all
+
+
+def _default_device() -> str:
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _as_tensor(value) -> torch.Tensor:
+    """Scalar (float, None or tensor) -> tensor on the reduction device (None -> NaN)."""
+    if torch.is_tensor(value):
+        return value
+    if value is None:
+        value = float("nan")
+    return torch.tensor(float(value), device=_default_device())
+
+
+def sync_keys_across_ranks(flat_hist: list[dict]) -> list[dict]:
+    """
+    Make the keys of every history entry identical on all ranks (same keys, same order).
+
+    flat_hist: one flat dict (key -> scalar) per logged step on this rank.
+    Returns the same entries with the union of the keys of all ranks, in an order that is
+    identical on every rank; keys this rank lacks get the value None (reduced as NaN).
+    Without torch.distributed (single process) the input is returned unchanged.
+    """
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return flat_hist
+    local_keys = [list(d.keys()) for d in flat_hist]
+    gathered: list = [None] * torch.distributed.get_world_size()
+    torch.distributed.all_gather_object(gathered, local_keys)
+    n_hist = max(len(k) for k in gathered)
+    out = []
+    for i in range(n_hist):
+        keys: list = []
+        seen: set = set()
+        for rank_keys in gathered:  # rank order: identical result on every rank
+            for k in rank_keys[i] if i < len(rank_keys) else []:
+                if k not in seen:
+                    seen.add(k)
+                    keys.append(k)
+        local = flat_hist[i] if i < len(flat_hist) else {}
+        out.append({k: local.get(k, None) for k in keys})
+    return out
