@@ -13,7 +13,8 @@
 #
 # IMPORTANT: `model_input`, `target_input` and `losses` must REPLACE the ones of your base
 # config, not be merged with them (an extra `forecasting` entry in model_input would add a
-# second student view / break the source-target correspondence).
+# second student view / break the source-target correspondence). When this config is passed
+# as an overwrite (--config) on top of the default config, `replace_blocks` below does that.
 #
 # Two set-ups are shown:
 #   A) EMA teacher  : self-supervised pretraining on ERA5 + satellites (V-JEPA 2.1)
@@ -21,6 +22,12 @@
 #                     ERA5 + satellites as students
 # Set-up B is active below; the lines to change for A are marked "A)".
 # ---------------------------------------------------------------------------------------
+
+# blocks replaced (not merged) when this file is an overwrite config (--config)
+replace_blocks:
+  - training_config.model_input
+  - training_config.target_input
+  - training_config.losses
 
 # ---- latent ---------------------------------------------------------------------------
 # hl5 and hl8 latent levels. For set-up B the hl8 entry (domain, pad_rings, ...) must be

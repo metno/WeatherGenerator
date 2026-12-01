@@ -18,7 +18,8 @@
 #            is discarded and only the encoder is loaded.)
 #
 # Copy the blocks into your full stage-3 base config (--base-config). model_input,
-# target_input and losses must replace the base config's entries (not merge with them).
+# target_input and losses must replace the base config's entries (not merge with them):
+# in an overwrite config (--config) list them in `replace_blocks` (see below).
 #
 # Latent sizes: the CARRA2 decoder reads the adapter output, whose size is the stage-2
 # predictor's out_dim (= the autoencoder's latent size), so the student's own hl8 latent
@@ -26,6 +27,12 @@
 # autoencoder's latent size (latent_levels[hl8].dim_embed); otherwise init_from stops with a
 # shape-mismatch error.
 # ---------------------------------------------------------------------------------------
+
+# blocks replaced (not merged) when this file is an overwrite config (--config)
+replace_blocks:
+  - training_config.model_input
+  - training_config.target_input
+  - training_config.losses
 
 # ---- latent: same levels / domains / sizes as stage 2 ---------------------------------
 latent_levels:

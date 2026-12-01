@@ -139,15 +139,18 @@ def _strip_interpolation(conf: Config) -> Config:
     """Recursively convert interpolated timedelta/datetime objects to strings."""
     stripped = {}
     if OmegaConf.is_dict(conf):
-        for key in list(conf.keys()):
-            key = str(key)
-            if OmegaConf.is_missing(conf, key):
+        for orig_key in list(conf.keys()):
+            # Look values up with the original key: configs can have non-string keys (e.g.
+            # latent levels `levels: {5: ..., 8: ...}`), and conf["5"] does not find key 5.
+            # The output key is a string (JSON object keys are strings).
+            key = str(orig_key)
+            if OmegaConf.is_missing(conf, orig_key):
                 val = "???"
-            elif OmegaConf.is_config(conf[key]):
-                val = _strip_interpolation(conf[key])
+            elif OmegaConf.is_config(conf[orig_key]):
+                val = _strip_interpolation(conf[orig_key])
             elif key.startswith("_"):
                 continue  # Skip hidden/backup keys
-            elif OmegaConf.is_interpolation(conf, key):
+            elif OmegaConf.is_interpolation(conf, orig_key):
                 raw_key = f"_{key}"
                 assert raw_key in conf, (
                     f"Backup key: {raw_key} expected for interpolated key: {key}"
@@ -155,7 +158,7 @@ def _strip_interpolation(conf: Config) -> Config:
                 # Retrieve the value from the backup key (resolves interpolation)
                 val = conf[raw_key]
             else:
-                val = conf[key]
+                val = conf[orig_key]
 
             stripped[key] = val
     elif OmegaConf.is_list(conf):
@@ -468,9 +471,46 @@ def load_merge_configs(
     # use OmegaConf.unsafe_merge if too slow
     c = OmegaConf.merge(base_config, private_config, *overwrite_configs)
     assert isinstance(c, Config)
+    # blocks that a config asks to replace instead of merge (see _apply_replace_blocks)
+    for overwrite_config in (private_config, *overwrite_configs):
+        c = _apply_replace_blocks(c, overwrite_config)
     c = _sanitize_time_keys(c)
 
     return c
+
+
+def _apply_replace_blocks(config: Config, overwrite_config: Config) -> Config:
+    """
+    Replace (instead of merge) the blocks listed in `replace_blocks` of an overwrite config.
+
+    OmegaConf merges dicts key by key, so an overwrite config cannot remove entries of the
+    base config: e.g. the default `training_config.model_input.forecasting` view and the
+    default `training_config.losses.physical` loss term survive next to the views / losses
+    of an SSL config. An overwrite config can list dotted paths in `replace_blocks`; the
+    merged value at each path is then replaced by the overwrite config's value, e.g.
+
+        replace_blocks:
+          - training_config.model_input
+          - training_config.target_input
+          - training_config.losses
+
+    Paths that the overwrite config does not set are ignored. Configs without
+    `replace_blocks` are merged exactly as before.
+    """
+    if overwrite_config is None or not OmegaConf.is_dict(overwrite_config):
+        return config
+    paths = overwrite_config.get("replace_blocks", None) or []
+    if isinstance(paths, str):
+        paths = [paths]
+    for path in paths:
+        value = OmegaConf.select(overwrite_config, str(path), default=None)
+        if value is None:
+            _logger.warning(f"replace_blocks: {path} is not set in the config, not replaced.")
+            continue
+        with open_dict(config):
+            OmegaConf.update(config, str(path), value, merge=False, force_add=True)
+        _logger.info(f"replace_blocks: replaced {path} (not merged with the base config).")
+    return config
 
 
 def _load_streams_in_config(config: Config) -> Config:
