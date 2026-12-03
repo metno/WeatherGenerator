@@ -7,9 +7,11 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import math
 from functools import partial
 
 import torch
+import torch.nn.functional as F
 from flash_attn import flash_attn_func, flash_attn_varlen_func
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
@@ -302,6 +304,22 @@ class MultiSelfAttentionHeadLocal(torch.nn.Module):
         return out
 
 
+VALID_RADIAL_WINDOWS = ("wendland", "cosine")
+
+
+def compute_radial_window(r_over_rad: torch.Tensor, window_type: str) -> torch.Tensor:
+    """Compactly supported radial weight w(r/R) in [0, 1], vanishing smoothly at r/R >= 1."""
+    q = r_over_rad.clamp(min=0.0, max=1.0)
+    if window_type == "wendland":
+        # Wendland C^2 kernel: w(1) = 0 and w'(1) = 0
+        return ((1.0 - q) ** 4) * (4.0 * q + 1.0)
+    if window_type == "cosine":
+        return 0.5 * (1.0 + torch.cos(math.pi * q))
+    raise ValueError(
+        f"decoder_radial_window must be one of {VALID_RADIAL_WINDOWS}, got {window_type!r}"
+    )
+
+
 class MultiCrossAttentionHeadVarlen(torch.nn.Module):
     def __init__(
         self,
@@ -319,6 +337,9 @@ class MultiCrossAttentionHeadVarlen(torch.nn.Module):
         dim_aux=None,
         norm_eps=1e-5,
         attention_dtype=torch.bfloat16,
+        radial_window: str | None = None,
+        radial_rel_pos: bool = True,
+        radial_chunk_size: int = 16384,
     ):
         super(MultiCrossAttentionHeadVarlen, self).__init__()
 
@@ -327,6 +348,13 @@ class MultiCrossAttentionHeadVarlen(torch.nn.Module):
         self.with_residual = with_residual
         self.with_flash = with_flash
         self.softcap = softcap
+        if radial_window is not None and radial_window not in VALID_RADIAL_WINDOWS:
+            raise ValueError(
+                f"radial_window must be None or one of {VALID_RADIAL_WINDOWS}, "
+                f"got {radial_window!r}"
+            )
+        self.radial_window = radial_window
+        self.radial_chunk_size = int(radial_chunk_size)
 
         if norm_type == "LayerNorm":
             norm = partial(torch.nn.LayerNorm, elementwise_affine=False, eps=norm_eps)
@@ -363,10 +391,116 @@ class MultiCrossAttentionHeadVarlen(torch.nn.Module):
         self.lnorm_q = lnorm(self.dim_head_proj, eps=norm_eps)
         self.lnorm_k = lnorm(self.dim_head_proj, eps=norm_eps)
 
-        self.dtype = attention_dtype
-        assert with_flash, "Only flash attention supported at the moment"
+        self.rel_pos_bias = None
+        if self.radial_window is not None and radial_rel_pos:
+            # Continuous directional + radial relative position bias per attention head
+            self.rel_pos_bias = torch.nn.Sequential(
+                torch.nn.Linear(4, 32),
+                torch.nn.SiLU(),
+                torch.nn.Linear(32, num_heads),
+            )
 
-    def forward(self, x_q, x_kv, x_q_lens=None, x_kv_lens=None, ada_ln_aux=None):
+        self.dtype = attention_dtype
+        if self.radial_window is None:
+            assert with_flash, "Only flash attention supported at the moment"
+
+    def _forward_radial(
+        self,
+        qs: torch.Tensor,
+        ks: torch.Tensor,
+        vs: torch.Tensor,
+        kv_centres: torch.Tensor,
+        kv_radii: torch.Tensor,
+        kv_valid: torch.Tensor,
+        seg_of_pt: torch.Tensor,
+        p_r3: torch.Tensor,
+        dropout_rate: float,
+    ) -> torch.Tensor:
+        """Exact chunked cross-attention over the local 1-ring with compact radial windowing."""
+        num_seg, k_max = kv_valid.shape
+        ks_seg = ks.reshape(num_seg, k_max, self.num_heads, self.dim_head_proj)
+        vs_seg = vs.reshape(num_seg, k_max, self.num_heads, self.dim_head_proj)
+
+        n_pts = qs.shape[0]
+        scale = 1.0 / math.sqrt(self.dim_head_proj)
+        outs_chunks = []
+
+        for i0 in range(0, n_pts, self.radial_chunk_size):
+            i1 = min(i0 + self.radial_chunk_size, n_pts)
+            seg = seg_of_pt[i0:i1]
+            p = p_r3[i0:i1]
+            c = kv_centres[seg]
+            rad = kv_radii[seg]
+            valid = kv_valid[seg]
+
+            # Geometry in fp32 even under bf16 autocast (bf16 rounding ~25 km at hl8)
+            with torch.autocast(device_type=p.device.type, enabled=False):
+                diff = p.float().unsqueeze(1) - c.float()  # (C, K, 3)
+                dist = torch.linalg.norm(diff, dim=-1)  # (C, K)
+                rad_safe = rad.float().clamp(min=1e-8)
+                r_over_rad = dist / rad_safe
+                w = compute_radial_window(r_over_rad, self.radial_window)
+
+                active = valid & (dist < rad_safe)
+                has_active = active.any(dim=-1, keepdim=True)
+                if not has_active.all():
+                    nearest = torch.where(valid, dist, torch.full_like(dist, float("inf"))).argmin(
+                        dim=-1, keepdim=True
+                    )
+                    fallback = torch.zeros_like(active).scatter_(1, nearest, True)
+                    active = torch.where(has_active, active, fallback)
+                    w = torch.where(
+                        has_active,
+                        w,
+                        torch.where(fallback, torch.ones_like(w), torch.zeros_like(w)),
+                    )
+                log_w = torch.where(
+                    active,
+                    torch.log(w.clamp(min=1e-12)),
+                    torch.full_like(w, float("-inf")),
+                )
+
+            q_c = qs[i0:i1]
+            k_c = ks_seg[seg]
+            v_c = vs_seg[seg]
+            logits = torch.einsum("chd,ckhd->chk", q_c.float(), k_c.float()) * scale
+            if self.softcap > 0.0:
+                logits = self.softcap * torch.tanh(logits / self.softcap)
+
+            if self.rel_pos_bias is not None:
+                rel_in = torch.cat(
+                    [diff / rad_safe.unsqueeze(-1), r_over_rad.clamp(max=2.0).unsqueeze(-1)],
+                    dim=-1,
+                )
+                bias = (
+                    self.rel_pos_bias(rel_in.to(self.rel_pos_bias[0].weight.dtype))
+                    .float()
+                    .transpose(1, 2)
+                )
+                logits = logits + bias
+
+            logits = logits + log_w.unsqueeze(1)
+            attn = torch.softmax(logits, dim=-1)
+            if dropout_rate > 0.0:
+                attn = F.dropout(attn, p=dropout_rate, training=True)
+            out_c = torch.einsum("chk,ckhd->chd", attn.to(v_c.dtype), v_c)
+            outs_chunks.append(out_c)
+
+        return torch.cat(outs_chunks, dim=0)
+
+    def forward(
+        self,
+        x_q,
+        x_kv,
+        x_q_lens=None,
+        x_kv_lens=None,
+        ada_ln_aux=None,
+        kv_centres=None,
+        kv_radii=None,
+        kv_valid=None,
+        seg_of_pt=None,
+        p_r3=None,
+    ):
         if self.with_residual:
             x_q_in = x_q
         x_q = self.lnorm_in_q(x_q) if ada_ln_aux is None else self.lnorm_in_q(x_q, ada_ln_aux)
@@ -383,7 +517,16 @@ class MultiCrossAttentionHeadVarlen(torch.nn.Module):
         # set dropout rate according to training/eval mode as required by flash_attn
         dropout_rate = self.dropout_rate if self.training else 0.0
 
-        if x_kv_lens is not None:
+        if self.radial_window is not None:
+            if kv_centres is None or kv_radii is None or kv_valid is None or p_r3 is None:
+                raise ValueError(
+                    "MultiCrossAttentionHeadVarlen with radial_window requires "
+                    "kv_centres, kv_radii, kv_valid, seg_of_pt, and p_r3."
+                )
+            outs = self._forward_radial(
+                qs, ks, vs, kv_centres, kv_radii, kv_valid, seg_of_pt, p_r3, dropout_rate
+            )
+        elif x_kv_lens is not None:
             cum_x_q_lens = torch.cumsum(x_q_lens, 0, dtype=torch.int32)
             cum_x_kv_lens = torch.cumsum(x_kv_lens, 0, dtype=torch.int32)
             outs = flash_attn_varlen_func(

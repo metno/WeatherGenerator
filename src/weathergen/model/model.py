@@ -206,6 +206,12 @@ class ModelParams(torch.nn.Module):
             requires_grad=False,
         )
 
+        # Unit-sphere cell centres (x, y, z) in the tokenizer frame (used by radial-window decoder)
+        self.cell_centres_r3 = torch.nn.Parameter(
+            torch.empty((self.num_healpix_cells, 3), dtype=torch.float32),
+            requires_grad=False,
+        )
+
         self.q_cells_lens = torch.nn.Parameter(
             torch.ones(self.num_healpix_cells + 1, dtype=torch.int32), requires_grad=False
         )
@@ -331,6 +337,12 @@ class ModelParams(torch.nn.Module):
         # nbors *and* self
         self.hp_nbours.data[:, 0] = torch.arange(temp.shape[0], device=self.hp_nbours.device)
         self.hp_nbours.data[:, 1:] = torch.from_numpy(temp).to(self.hp_nbours.device)
+
+        verts_c, _ = healpix_verts_rots(self.healpix_level, 0.5, 0.5)
+        verts_c = verts_c[torch.from_numpy(np.asarray(self.domain.active_cells, dtype=np.int64))]
+        self.cell_centres_r3.data.copy_(
+            verts_c.to(device=self.cell_centres_r3.device, dtype=torch.float32)
+        )
 
         # precompute for varlen attention
         self.q_cells_lens.data.fill_(1)
@@ -1127,13 +1139,17 @@ class Model(torch.nn.Module):
         tokens_flat = tokens.reshape(-1, s[-1])
 
         # pair with tokens from assimilation engine to obtain target tokens
+        use_radial_decoder = (
+            self.cf.get("decoder_radial_window", None) is not None
+            and self.cf.decoder_type != "Linear"
+        )
         for stream_name in self.streams.keys():
             # forcing streams are input-only and have no decoder / prediction head
             if stream_name not in self.pred_heads:
                 continue
 
             # multi-resolution latent: key/value pool of this stream's decoder
-            if tokens_lvl is not None:
+            if tokens_lvl is not None and not use_radial_decoder:
                 tokens_nbors, tokens_nbors_lens, tokens_flat = self.predict_decoders_kv_multi_level(
                     model_params, stream_name, tokens_lvl, batch_size
                 )
@@ -1184,12 +1200,35 @@ class Model(torch.nn.Module):
                         tcs_lens,
                     ).unsqueeze(0)  # add ensemble dim: shape is then [1, preds_per_coord, channels]
                 else:
+                    kv_geometry = None
+                    stream_tokens_nbors = tokens_nbors
+                    stream_tokens_nbors_lens = tokens_nbors_lens
+                    if self.cf.get("decoder_radial_window", None) is not None:
+                        if self.cf.decoder_type != "PerceiverIOCoordConditioning":
+                            raise NotImplementedError(
+                                "decoder_radial_window is only supported with "
+                                "decoder_type: PerceiverIOCoordConditioning"
+                            )
+                        (
+                            stream_tokens_nbors,
+                            stream_tokens_nbors_lens,
+                            kv_geometry,
+                        ) = self._build_radial_kv_geometry(
+                            model_params,
+                            stream_name,
+                            tokens,
+                            tokens_lvl,
+                            batch_size,
+                            t_coords,
+                            tcs_lens,
+                        )
                     tc_tokens = self.target_token_engines[stream_name](
-                        latent=tokens_nbors,
+                        latent=stream_tokens_nbors,
                         output=tc_tokens,
-                        latent_lens=tokens_nbors_lens,
+                        latent_lens=stream_tokens_nbors_lens,
                         output_lens=tcs_lens,
                         coordinates=t_coords,
+                        **({"kv_geometry": kv_geometry} if kv_geometry is not None else {}),
                     )
 
                     # final prediction head to map back to physical space
@@ -1268,3 +1307,130 @@ class Model(torch.nn.Module):
             ]
         )
         return tokens_nbors, tokens_nbors_lens, toks_s.reshape(-1, toks_s.shape[-1])
+
+    def _build_radial_kv_geometry(
+        self,
+        model_params,
+        stream_name: str,
+        tokens: torch.Tensor,
+        tokens_lvl: dict | None,
+        batch_size: int,
+        t_coords: torch.Tensor,
+        tcs_lens: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, ...]]:
+        """Build fixed-width 1-ring K/V tensors and cell-centre geometry for radial-window decoding.
+
+        Deduplicates repeated self-fill slots in ``hp_nbours`` so boundary cells are never
+        double-counted in softmax attention, and assigns each latent level its own cutoff radius
+        ``R_l = decoder_radial_radius_factor * sqrt(4*pi / (12 * 4^l))``.
+        """
+        p_r3 = t_coords[..., -3:].to(torch.float32)
+        norms = p_r3.norm(dim=-1)
+        if not torch.allclose(norms, torch.ones_like(norms), atol=1e-2):
+            raise ValueError(
+                "decoder_radial_window requires unit-sphere (x, y, z) in the last 3 channels of "
+                "target coordinates (set decoder_global_coords: True or target_coords.abs_coords: "
+                "'r3' / 'r3_fourier')."
+            )
+
+        nq = self.cf.ae_local_num_queries
+        radius_factor = float(self.cf.get("decoder_radial_radius_factor", 1.15))
+        dev = p_r3.device
+
+        if tokens_lvl is None:
+            lvl = self.cf.healpix_level
+            num_cells_s = self.num_healpix_cells
+            dim = tokens.shape[-1]
+            hp_nbours = model_params.hp_nbours.to(torch.long)  # (num_cells_s, 9)
+            dedup = torch.ones_like(hp_nbours, dtype=torch.bool)
+            dedup[:, 1:] = hp_nbours[:, 1:] != hp_nbours[:, :1]
+
+            b_off = (torch.arange(batch_size, device=dev) * num_cells_s).view(-1, 1, 1)
+            idxs = (hp_nbours.unsqueeze(0) + b_off).flatten()
+            kv = tokens.reshape(batch_size * num_cells_s, nq, dim)[idxs]
+            kv = kv.reshape(batch_size * num_cells_s, hp_nbours.shape[1] * nq, dim)
+
+            centres_l = model_params.cell_centres_r3[hp_nbours]  # (num_cells_s, 9, 3)
+            centres_l = centres_l.unsqueeze(2).expand(-1, -1, nq, -1).reshape(num_cells_s, -1, 3)
+            kv_centres = centres_l.repeat(batch_size, 1, 1)
+            h_l = math.sqrt(4.0 * math.pi / (12.0 * (4**lvl)))
+            kv_radii = torch.full(
+                (batch_size * num_cells_s, kv.shape[1]),
+                radius_factor * h_l,
+                dtype=torch.float32,
+                device=dev,
+            )
+            valid_l = dedup.unsqueeze(-1).expand(-1, -1, nq).reshape(num_cells_s, -1)
+            kv_valid = valid_l.repeat(batch_size, 1)
+        else:
+            ls = self.encoder.stream_encode_level[stream_name]
+            num_cells_s = len(self.domain_pyramid.domain(ls))
+            kv_proj = getattr(self.target_token_engines[stream_name], "kv_proj", None)
+            parts, centre_parts, radius_parts, valid_parts = [], [], [], []
+            for lvl in self.encoder.stream_decode_levels[stream_name]:
+                toks_l = tokens_lvl[lvl][:, self.num_aux_tokens :]
+                if kv_proj is not None and str(lvl) in kv_proj:
+                    toks_l = kv_proj[str(lvl)](toks_l)
+                dim = toks_l.shape[-1]
+                mp_l = model_params.params_for(lvl)
+                num_cells_l = len(self.domain_pyramid.domain(lvl))
+                hp_nbours = mp_l.hp_nbours.to(torch.long)
+                dedup = torch.ones_like(hp_nbours, dtype=torch.bool)
+                dedup[:, 1:] = hp_nbours[:, 1:] != hp_nbours[:, :1]
+
+                b_off = (torch.arange(batch_size, device=dev) * num_cells_l).view(-1, 1, 1)
+                idxs = (hp_nbours.unsqueeze(0) + b_off).flatten()
+                ring = toks_l.reshape(batch_size * num_cells_l, nq, dim)[idxs]
+                ring = ring.reshape(batch_size * num_cells_l, hp_nbours.shape[1] * nq, dim)
+
+                centres_l = mp_l.cell_centres_r3[hp_nbours]
+                centres_l = (
+                    centres_l.unsqueeze(2).expand(-1, -1, nq, -1).reshape(num_cells_l, -1, 3)
+                )
+                valid_l = dedup.unsqueeze(-1).expand(-1, -1, nq).reshape(num_cells_l, -1)
+                h_l = math.sqrt(4.0 * math.pi / (12.0 * (4**lvl)))
+
+                if lvl == ls:
+                    centres_seg = centres_l.repeat(batch_size, 1, 1)
+                    valid_seg = valid_l.repeat(batch_size, 1)
+                else:
+                    anc = torch.as_tensor(
+                        self.domain_pyramid.ancestor_of(ls, lvl), dtype=torch.long, device=dev
+                    )
+                    anc_clamped = anc.clamp(min=0)
+                    rows = anc_clamped.repeat(batch_size) + (
+                        torch.arange(batch_size, device=dev).repeat_interleave(num_cells_s)
+                        * num_cells_l
+                    )
+                    ring = ring[rows]
+                    centres_seg = centres_l[anc_clamped].repeat(batch_size, 1, 1)
+                    anc_ok = (anc >= 0).unsqueeze(1).repeat(batch_size, 1)
+                    valid_seg = valid_l[anc_clamped].repeat(batch_size, 1) & anc_ok
+
+                parts.append(ring)
+                centre_parts.append(centres_seg)
+                radius_parts.append(
+                    torch.full(
+                        (batch_size * num_cells_s, ring.shape[1]),
+                        radius_factor * h_l,
+                        dtype=torch.float32,
+                        device=dev,
+                    )
+                )
+                valid_parts.append(valid_seg)
+
+            kv = torch.cat(parts, dim=1)
+            kv_centres = torch.cat(centre_parts, dim=1)
+            kv_radii = torch.cat(radius_parts, dim=1)
+            kv_valid = torch.cat(valid_parts, dim=1)
+
+        num_seg, k_max = kv_valid.shape
+        seg_of_pt = torch.repeat_interleave(
+            torch.arange(num_seg, device=dev), tcs_lens[1:].to(dev).long()
+        )
+        tokens_nbors = kv.flatten(0, 1)
+        tokens_nbors_lens = torch.full(
+            (num_seg + 1,), fill_value=k_max, dtype=torch.int32, device=dev
+        )
+        tokens_nbors_lens[0] = 0
+        return tokens_nbors, tokens_nbors_lens, (kv_centres, kv_radii, kv_valid, seg_of_pt, p_r3)

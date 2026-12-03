@@ -792,6 +792,10 @@ class TargetPredictionEngineClassic(nn.Module):
         dim_latent = dim_latent or self.cf.ae_global_dim_embed
         pred_dropout_rate = self.cf.get("pred_dropout_rate", 0.1)
 
+        radial_window = self.cf.get("decoder_radial_window", None)
+        radial_rel_pos = bool(self.cf.get("decoder_radial_rel_pos", True))
+        radial_chunk_size = int(self.cf.get("decoder_radial_chunk_size", 16384))
+
         for i in range(len(self.dims_embed) - 1):
             # Multi-Cross Attention Head
             self.tte.append(
@@ -810,6 +814,9 @@ class TargetPredictionEngineClassic(nn.Module):
                     dim_aux=self.dim_coord_in,
                     norm_eps=self.cf.norm_eps,
                     attention_dtype=get_dtype(self.cf.attention_dtype),
+                    radial_window=radial_window,
+                    radial_rel_pos=radial_rel_pos,
+                    radial_chunk_size=radial_chunk_size,
                 )
             )
 
@@ -855,7 +862,15 @@ class TargetPredictionEngineClassic(nn.Module):
                 }
             )
 
-    def forward(self, latent, output, latent_lens, output_lens, coordinates):
+    def forward(
+        self,
+        latent,
+        output,
+        latent_lens,
+        output_lens,
+        coordinates,
+        kv_geometry: tuple[torch.Tensor, ...] | None = None,
+    ):
         tc_tokens = output
         tcs_lens = output_lens
         tokens_stream = latent
@@ -865,6 +880,17 @@ class TargetPredictionEngineClassic(nn.Module):
         for ib, block in enumerate(self.tte):
             if self.cf.pred_self_attention and ib % 3 == 1:
                 tc_tokens = checkpoint(block, tc_tokens, tcs_lens, tcs_aux, use_reentrant=False)
+            elif kv_geometry is not None and isinstance(block, MultiCrossAttentionHeadVarlen):
+                tc_tokens = checkpoint(
+                    block,
+                    tc_tokens,
+                    tokens_stream,
+                    tcs_lens,
+                    tokens_lens,
+                    tcs_aux,
+                    *kv_geometry,
+                    use_reentrant=False,
+                )
             else:
                 tc_tokens = checkpoint(
                     block,
