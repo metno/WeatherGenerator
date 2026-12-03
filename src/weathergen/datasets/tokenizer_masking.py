@@ -190,6 +190,7 @@ class TokenizerMasking(Tokenizer):
             encode_times_target,
             verts_diff_norm_factors=self.hpy_verts_diff_norm_factors,
             global_coords=self.global_coords,
+            target_coords_cfg=stream_info.get("target_coords"),
         )
 
         return (coords_local, coords_per_cell)
@@ -224,6 +225,7 @@ class TokenizerMasking(Tokenizer):
             encode_times_target,
             verts_diff_norm_factors=self.hpy_verts_diff_norm_factors,
             global_coords=self.global_coords,
+            target_coords_cfg=stream_info.get("target_coords"),
         )
 
         idxs_ord_inv = None

@@ -16,6 +16,78 @@ from weathergen.datasets.utils import (
 # 99 cell-relative channels when `decoder_global_coords` is on (cristianl/metno-develop 272694d).
 # Must stay in sync with MultiStreamDataSampler.get_targets_coords_size().
 NUM_GLOBAL_COORD_CHANNELS = 3
+DEFAULT_ABS_COORDS_NUM_FREQS = 10
+CELL_POINT_NAMES = ("south_vertex", "east_vertex", "north_vertex", "west_vertex", "center")
+VALID_ABS_COORDS = (False, True, "sincos_deg", "geoinfo", "r3", "r3_fourier")
+
+
+def _parse_target_coords_cfg(target_coords_cfg: dict | None) -> tuple:
+    """Validate and unpack per-stream ``target_coords`` config (aligned with upstream PR #3116)."""
+    cfg = target_coords_cfg or {}
+    abs_coords = cfg.get("abs_coords", False)
+    if abs_coords not in VALID_ABS_COORDS:
+        raise ValueError(
+            f"target_coords.abs_coords must be one of {VALID_ABS_COORDS}, got {abs_coords!r}"
+        )
+    num_freqs = int(cfg.get("abs_coords_num_freqs", DEFAULT_ABS_COORDS_NUM_FREQS))
+    if abs_coords == "r3_fourier" and num_freqs < 1:
+        raise ValueError(f"target_coords.abs_coords_num_freqs must be >= 1, got {num_freqs}")
+
+    lcfg = cfg.get("local_coords", {}) or {}
+    ref_points = lcfg.get("relative_to_reference_point", "all")
+    if ref_points is not False and ref_points != "all":
+        ref_points = list(ref_points)
+        unknown = [p for p in ref_points if p not in CELL_POINT_NAMES]
+        if unknown:
+            raise ValueError(
+                f"target_coords.local_coords.relative_to_reference_point contains unknown "
+                f"entries {unknown!r}; expected subset of {CELL_POINT_NAMES}"
+            )
+    cell_shape = bool(lcfg.get("cell_shape", True))
+    rel_nbors = bool(lcfg.get("relative_to_nbors", True))
+    normalization = lcfg.get("normalization", None)
+    if normalization is not None:
+        normalization = bool(normalization)
+    return abs_coords, num_freqs, ref_points, cell_shape, rel_nbors, normalization
+
+
+def compute_target_coords_size(
+    geoinfo_size: int,
+    target_coords_cfg: dict | None = None,
+    global_coords: bool = False,
+) -> int:
+    """Return total decoder target coordinate channel count for a stream."""
+    abs_coords, num_freqs, ref_points, cell_shape, rel_nbors, _ = _parse_target_coords_cfg(
+        target_coords_cfg
+    )
+    # 1 (stream_id) + 5 (time encoding) + geoinfos
+    size = 1 + 5 + geoinfo_size
+    if abs_coords in (True, "sincos_deg"):
+        size += 4
+    elif abs_coords == "r3_fourier":
+        size += 6 * num_freqs
+
+    if ref_points == "all":
+        size += 5 * 3
+    elif ref_points is not False:
+        size += 3 * len(ref_points)
+    if cell_shape:
+        size += 5 * (4 * 3)
+    if rel_nbors:
+        size += 8 * 3
+
+    # unit-sphere R3 position always goes in the last 3 channels when enabled
+    if global_coords or abs_coords in ("r3", "r3_fourier"):
+        size += NUM_GLOBAL_COORD_CHANNELS
+    return size
+
+
+def _r3_fourier_features(target_coords_r3: torch.Tensor, num_freqs: int) -> torch.Tensor:
+    """Smooth multi-frequency Fourier features of unit-sphere (x, y, z) coordinates."""
+    freqs = 2.0 ** torch.arange(num_freqs, device=target_coords_r3.device, dtype=torch.float32)
+    angles = target_coords_r3.float().unsqueeze(-1) * (freqs * np.pi)  # (N, 3, F)
+    return torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1).flatten(-2, -1)
+
 
 # on some clusters our numpy version is pinned to be 1.x.x where the np.argsort does not
 # the stable=True argument
@@ -353,6 +425,7 @@ def tokenize_apply_mask_target(
     enc_time,
     verts_diff_norm_factors=None,
     global_coords: bool = False,
+    target_coords_cfg: dict | None = None,
 ):
     """
     Apply masking to the data.
@@ -421,6 +494,7 @@ def tokenize_apply_mask_target(
             hpy_nctrs,
             verts_diff_norm_factors,
             global_coords=global_coords,
+            target_coords_cfg=target_coords_cfg,
         )
         coords_local.requires_grad = False
     else:
@@ -477,88 +551,142 @@ def get_target_coords_local(
     nctrs,
     verts_diff_norm_factors=None,
     global_coords: bool = False,
+    target_coords_cfg: dict | None = None,
 ):
-    """Generate local coordinates for target coords w.r.t healpix cell vertices and
-    and for healpix cell vertices themselves
+    """Generate target coordinates for the decoder.
 
-    verts_diff_norm_factors : (mean, std), each of shape [3], to z-score the local relative
-        coords (channels 0..98 after the geoinfos); None leaves them unnormalised.
-    global_coords : append the point's unit-sphere position (x, y, z) as channels 99..101;
-        these are the only geometry channels that are continuous across cell boundaries.
+    By default (``target_coords_cfg=None``), reproduces the legacy layout:
+    ``[stream_id, target_times, target_geoinfos, 99 cell-relative channels, (optional R3)]``.
+    When ``target_coords_cfg`` is provided (aligned with upstream PR #3116), absolute and local
+    coordinate subsets can be toggled per stream; when ``global_coords`` is True or
+    ``abs_coords`` is ``"r3"`` / ``"r3_fourier"``, the smooth unit-sphere position ``(x, y, z)``
+    is always placed in the last 3 channels.
     """
 
-    # target_coords_lens = [len(t) for t in target_coords]
-    # tcs, target_coords = tcs_optimized(target_coords)
     target_coords = s2tor3(*theta_phi_to_standard_coords(coords))
     tcs = torch.split(target_coords, masked_points_per_cell.tolist())
 
     if target_coords.shape[0] == 0:
         return torch.tensor([])
-    # target_geoinfos = torch.cat(target_geoinfos)
-    # target_times = torch.cat(target_times)
 
     assert len(verts_rots) == 5, "expected rotations for verts00, 10, 11, 01, mm"
 
-    a = torch.zeros(
-        [
-            *target_coords.shape[:-1],
-            1
-            + target_geoinfos.shape[1]
-            + target_times.shape[1]
-            + 5 * (3 * 5)
-            + 3 * 8
-            + (NUM_GLOBAL_COORD_CHANNELS if global_coords else 0),
-        ]
+    abs_coords, num_freqs, ref_points, cell_shape, rel_nbors, cfg_norm = _parse_target_coords_cfg(
+        target_coords_cfg
     )
-    a[..., 0] = stream_id
-    geoinfo_offset = 1
-    a[..., geoinfo_offset : geoinfo_offset + target_times.shape[1]] = target_times
-    geoinfo_offset += target_times.shape[1]
-    a[..., geoinfo_offset : geoinfo_offset + target_geoinfos.shape[1]] = target_geoinfos
-    geoinfo_offset += target_geoinfos.shape[1]
+    # Per-stream normalization overrides global verts_diff_norm_factors when explicitly set
+    norm_factors = None if cfg_norm is False else verts_diff_norm_factors
 
     ref = torch.tensor([1.0, 0.0, 0.0])
+    use_legacy_layout = target_coords_cfg is None
 
-    tcs_lens = torch.tensor([tt.shape[0] for tt in tcs], dtype=torch.int32)
-    tcs_lens_mask = tcs_lens > 0
-    tcs_lens = tcs_lens[tcs_lens_mask]
-
-    vls = torch.cat(
-        [
-            vl.repeat([tt, 1, 1])
-            for tt, vl in zip(tcs_lens, verts_local[tcs_lens_mask], strict=False)
-        ],
-        0,
-    )
-    vls = vls.transpose(0, 1)
-
-    # per reference vertex (south, east, north, west, centre) 15 channels: 3 for the points
-    # w.r.t. the vertex, then 12 for the other 4 vertices of the cell w.r.t. the vertex
-    nvl = vls.shape[-1]
-    for iv, rots in enumerate(verts_rots):
-        zi = iv * (3 + nvl)
-        a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + 3)] = normalize_lcoords(
-            ref - locs_to_cell_coords_ctrs(rots, tcs), verts_diff_norm_factors
+    if use_legacy_layout:
+        a = torch.zeros(
+            [
+                *target_coords.shape[:-1],
+                1
+                + target_geoinfos.shape[1]
+                + target_times.shape[1]
+                + 5 * (3 * 5)
+                + 3 * 8
+                + (NUM_GLOBAL_COORD_CHANNELS if global_coords else 0),
+            ]
         )
-        zi += 3
-        a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + nvl)] = normalize_lcoords(
-            vls[iv], verts_diff_norm_factors
+        a[..., 0] = stream_id
+        geoinfo_offset = 1
+        a[..., geoinfo_offset : geoinfo_offset + target_times.shape[1]] = target_times
+        geoinfo_offset += target_times.shape[1]
+        a[..., geoinfo_offset : geoinfo_offset + target_geoinfos.shape[1]] = target_geoinfos
+        geoinfo_offset += target_geoinfos.shape[1]
+
+        tcs_lens = torch.tensor([tt.shape[0] for tt in tcs], dtype=torch.int32)
+        tcs_lens_mask = tcs_lens > 0
+        tcs_lens = tcs_lens[tcs_lens_mask]
+
+        vls = torch.cat(
+            [
+                vl.repeat([tt, 1, 1])
+                for tt, vl in zip(tcs_lens, verts_local[tcs_lens_mask], strict=False)
+            ],
+            0,
+        )
+        vls = vls.transpose(0, 1)
+
+        nvl = vls.shape[-1]
+        for iv, rots in enumerate(verts_rots):
+            zi = iv * (3 + nvl)
+            a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + 3)] = normalize_lcoords(
+                ref - locs_to_cell_coords_ctrs(rots, tcs), norm_factors
+            )
+            zi += 3
+            a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + nvl)] = normalize_lcoords(
+                vls[iv], norm_factors
+            )
+
+        tcs_ctrs = torch.cat([ref - torch.cat(locs_to_ctr_coords(c, tcs)) for c in nctrs], -1)
+        zi = 75
+        a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + (3 * 8))] = normalize_lcoords(
+            tcs_ctrs, norm_factors
         )
 
-    # points w.r.t. the centres of the 8 neighbouring cells
-    tcs_ctrs = torch.cat([ref - torch.cat(locs_to_ctr_coords(c, tcs)) for c in nctrs], -1)
-    zi = 75
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + (3 * 8))] = normalize_lcoords(
-        tcs_ctrs, verts_diff_norm_factors
-    )
+        if global_coords:
+            zi = 99
+            a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + NUM_GLOBAL_COORD_CHANNELS)] = (
+                target_coords
+            )
 
-    # smooth global position on the unit sphere (replaces a former assignment whose both
-    # sides were empty slices: `a` ended at channel geoinfo_offset + 99 and target_coords
-    # has only 3 channels)
-    if global_coords:
-        zi = 99
-        a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + NUM_GLOBAL_COORD_CHANNELS)] = (
-            target_coords
+        return a
+
+    # Configurable layout (PR #3116 schema + r3 / r3_fourier)
+    n_pts = target_coords.shape[0]
+    features = [
+        torch.full((n_pts, 1), stream_id, dtype=torch.float32, device=target_times.device),
+        target_times.to(torch.float32),
+        target_geoinfos.to(torch.float32),
+    ]
+
+    if abs_coords in (True, "sincos_deg"):
+        lat_lon = coords if abs_coords == "sincos_deg" else torch.deg2rad(coords)
+        features.extend(
+            [
+                torch.sin(lat_lon[:, [0]]).to(torch.float32),
+                torch.cos(lat_lon[:, [0]]).to(torch.float32),
+                torch.sin(lat_lon[:, [1]]).to(torch.float32),
+                torch.cos(lat_lon[:, [1]]).to(torch.float32),
+            ]
         )
+    elif abs_coords == "r3_fourier":
+        features.append(_r3_fourier_features(target_coords, num_freqs))
 
-    return a
+    cell_points_rots = dict(zip(CELL_POINT_NAMES, verts_rots, strict=True))
+    if ref_points is not False:
+        rot_names = list(CELL_POINT_NAMES) if ref_points == "all" else ref_points
+        for name in rot_names:
+            lcoord = ref - locs_to_cell_coords_ctrs(cell_points_rots[name], tcs)
+            features.append(normalize_lcoords(lcoord, norm_factors).to(torch.float32))
+
+    if cell_shape:
+        tcs_lens = torch.tensor([tt.shape[0] for tt in tcs], dtype=torch.int32)
+        tcs_lens_mask = tcs_lens > 0
+        tcs_lens = tcs_lens[tcs_lens_mask]
+        vls = torch.cat(
+            [
+                vl.repeat([tt, 1, 1])
+                for tt, vl in zip(tcs_lens, verts_local[tcs_lens_mask], strict=False)
+            ],
+            0,
+        )
+        features.append(normalize_lcoords(vls.flatten(1, 2), norm_factors).to(torch.float32))
+
+    if rel_nbors:
+        tcs_ctrs = torch.cat([ref - torch.cat(locs_to_ctr_coords(c, tcs)) for c in nctrs], -1)
+        nbors_factors = (
+            (2.0 * norm_factors[0], 2.0 * norm_factors[1]) if norm_factors is not None else None
+        )
+        features.append(normalize_lcoords(tcs_ctrs, nbors_factors).to(torch.float32))
+
+    # Keep smooth unit-sphere (x, y, z) in the last 3 channels when requested
+    if global_coords or abs_coords in ("r3", "r3_fourier"):
+        features.append(target_coords.to(torch.float32))
+
+    return torch.cat(features, dim=-1)

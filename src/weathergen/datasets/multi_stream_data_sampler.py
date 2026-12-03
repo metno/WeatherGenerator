@@ -32,7 +32,7 @@ from weathergen.datasets.masking import Masker
 from weathergen.datasets.stream_data import StreamData, spoof
 from weathergen.datasets.stream_levels import assign_stream_levels
 from weathergen.datasets.tokenizer_masking import TokenizerMasking
-from weathergen.datasets.tokenizer_utils import NUM_GLOBAL_COORD_CHANNELS
+from weathergen.datasets.tokenizer_utils import compute_target_coords_size
 from weathergen.datasets.utils import (
     get_tokens_lens,
 )
@@ -504,27 +504,19 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             target_times = np.asarray(target_times)
 
         if target_times.size:
-            candidate_dates = {
-                np.datetime64(timestamp, "ns") for timestamp in target_times
-            }
+            candidate_dates = {np.datetime64(timestamp, "ns") for timestamp in target_times}
         else:
-            target_idx = stream_data.sample_idx + (
-                self.time_step * step
-            ) // self.step_timedelta
+            target_idx = stream_data.sample_idx + (self.time_step * step) // self.step_timedelta
             target_window = self.time_window_handler.window(target_idx)
             candidate_dates = {
-                date
-                for date in missing_dates
-                if target_window.start <= date < target_window.end
+                date for date in missing_dates if target_window.start <= date < target_window.end
             }
 
         matching_dates = sorted(candidate_dates.intersection(missing_dates))
         if not matching_dates:
             return None
 
-        date_labels = ", ".join(
-            np.datetime_as_string(date, unit="s") for date in matching_dates
-        )
+        date_labels = ", ".join(np.datetime_as_string(date, unit="s") for date in matching_dates)
         return (
             f"Anemoi dataset marks target timestamp(s) {date_labels} missing for FFT CRPS "
             f"stream {stream_name!r}, sample {stream_data.sample_idx}, step {step}; "
@@ -536,6 +528,15 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         streams_datasets: dict[StreamName, _Stream] = {}
         for stream_name, stream_info in cf.streams.items():
             stream_info["data_paths"] = cf.get("data_paths", [])
+            cfg_stream_abs_coords = (stream_info.get("target_coords") or {}).get(
+                "abs_coords", False
+            )
+            if cfg_stream_abs_coords == "geoinfo":
+                abs_coords = ["cos_latitude", "sin_latitude", "cos_longitude", "sin_longitude"]
+                geoinfos = list(stream_info.get("geoinfo_channels") or [])
+                stream_info["geoinfo_channels"] = geoinfos + [
+                    c for c in abs_coords if c not in geoinfos
+                ]
             # list of sources for current stream
             streams_datasets[stream_name] = _Stream(stream_info, [])
             kwargs = {
@@ -686,16 +687,12 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         return [ds.readers[0].get_target_num_channels() for ds in self.streams_datasets.values()]
 
     def get_targets_coords_size(self):
-        # TODO: avoid hard coding magic values
-        # +6 at the end for stream_id and time encoding
         return [
-            (
-                ds.readers[0].get_geoinfo_size()
-                + (5 * (3 * 5))
-                + 3 * 8
-                + (NUM_GLOBAL_COORD_CHANNELS if self.decoder_global_coords else 0)
+            compute_target_coords_size(
+                ds.readers[0].get_geoinfo_size(),
+                target_coords_cfg=ds.info.get("target_coords"),
+                global_coords=self.decoder_global_coords,
             )
-            + 6
             for ds in self.streams_datasets.values()
         ]
 
