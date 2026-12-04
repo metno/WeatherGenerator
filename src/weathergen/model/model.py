@@ -9,6 +9,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import dataclasses
 import logging
 import math
 import typing
@@ -59,9 +60,16 @@ logger = logging.getLogger(__name__)
 type StreamName = str
 
 
+@dataclasses.dataclass(eq=False)
 class ModelOutput:
     """
     Representation of model output
+
+    A dataclass so that DistributedDataParallel finds the output tensors
+    (torch.nn.parallel.distributed._find_tensors only looks into tensors, lists, tuples,
+    dicts and dataclasses). With a plain class DDP sees no outputs and, with
+    find_unused_parameters=True, marks every parameter as unused after the forward:
+    backward then fails with "marked as ready twice".
     """
 
     physical: list[dict[StreamName, torch.Tensor]]
