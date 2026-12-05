@@ -204,7 +204,7 @@ conflicts = [
 ]
 
 [tool.uv.extra-build-dependencies]
-anemoi-datasets = ["setuptools<76", "wheel"]
+anemoi-datasets = ["setuptools<76", "wheel", "setuptools-scm<9"]
 cfunits = ["setuptools<76", "wheel"]
 antlr4-python3-runtime = ["setuptools<76", "wheel"]
 # Cartopy  requires setuptools >= 77

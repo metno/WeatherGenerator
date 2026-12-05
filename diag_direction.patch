@@ -1,0 +1,84 @@
+diff --git a/scripts/metno_checks/diag_haar_crps_levels.py b/scripts/metno_checks/diag_haar_crps_levels.py
+index a2c51f2..5c6a914 100644
+--- a/scripts/metno_checks/diag_haar_crps_levels.py
++++ b/scripts/metno_checks/diag_haar_crps_levels.py
+@@ -25,6 +25,17 @@ Second table: the large scales, after Gaussian smoothing with standard deviation
+   spread     RMS difference between members / RMS of the smoothed target anomaly
+   error      RMS error of the smoothed ensemble mean / RMS of the smoothed target anomaly
+ 
++Third table: direction check. The three Haar detail bands of one 2x2 block are
++  dx  ((a+c)-(b+d))/2: change along x (grid columns); large for streaks parallel to y
++  dy  ((a+b)-(c+d))/2: change along y (grid rows);    large for streaks parallel to x
++  dd  ((a+d)-(b+c))/2: diagonal (checkerboard) change
++For every level it prints, per band, the energy RMS(members) / RMS(target), and
++  x/y_t      RMS(dx) / RMS(dy) of the target: its own anisotropy (1 = no preferred direction)
++  x/y_p      the same for the members
++  aniso      x/y_p / x/y_t: > 1 the prediction has too much change along x (streaks along y,
++             "vertical" streaks on a map with y up), < 1 too much change along y
++  d/xy_p     RMS(dd) / RMS(dx, dy) of the members over the same of the target (> 1: checkerboard)
++
+ Values are normalised per channel with the dataset statistics (mean, stdev), as the loss
+ sees them. No random offset (as in validation).
+ 
+@@ -193,6 +204,8 @@ with zarrio_reader(fname) as zio:
+         if acc is None:
+             keys = ["crps", "mse", "s2", "nv", "flat", "xe2", "spr", "skl"]
+             acc = {k: torch.zeros(C, L, dtype=torch.double) for k in keys}
++            acc["s2b"] = torch.zeros(C, L, 3, dtype=torch.double)   # per band (dx, dy, dd)
++            acc["xe2b"] = torch.zeros(C, L, 3, dtype=torch.double)
+         gE = alpha / (E * (E - 1)) + (1 - alpha) / E**2 if E > 1 else 0.0
+         Yl, Xl, Vl = Yp, Xp, Vp
+         for lvl in range(L):
+@@ -205,7 +218,7 @@ with zarrio_reader(fname) as zio:
+             w = 1.0 / (en + eps)
+             Ll = 0.0
+             Ml = 0.0
+-            for yb, xb in zip(Yb, Xb):
++            for bi, (yb, xb) in enumerate(zip(Yb, Xb)):
+                 Ml = Ml + (w * (xb.mean(0) - yb) ** 2).sum((1, 2)) / w.sum((1, 2))
+                 crps = (xb - yb).abs().mean(0)
+                 for i in range(E - 1):
+@@ -213,6 +226,8 @@ with zarrio_reader(fname) as zio:
+                 Ll = Ll + (w * crps).sum((1, 2)) / w.sum((1, 2))
+                 acc["s2"][:, lvl] += (vb * yb**2).sum((1, 2))
+                 acc["xe2"][:, lvl] += (vb * (xb**2).mean(0)).sum((1, 2))
++                acc["s2b"][:, lvl, bi] += (vb * yb**2).sum((1, 2))
++                acc["xe2b"][:, lvl, bi] += (vb * (xb**2).mean(0)).sum((1, 2))
+                 if E > 1:
+                     acc["spr"][:, lvl] += (vb * xb.var(0, unbiased=True)).sum((1, 2))
+                     acc["skl"][:, lvl] += (vb * (xb.mean(0) - yb) ** 2).sum((1, 2)) * E / (E + 1)
+@@ -259,6 +274,34 @@ for lvl in range(L):
+ print("\nshare / mshare: share of each level in the Haar CRPS / Haar MSE now; "
+       "share_n / mshare_n: if each level were divided by s_l / s_l**2")
+ 
++# ---- direction check (per Haar band) ----
++tb = acc["s2b"].sqrt()                     # RMS target per band (common factor cancels)
++pb = acc["xe2b"].sqrt()                    # RMS members per band
++eb = pb / tb.clamp(min=1e-30)              # energy per band
++xy_t = tb[..., 0] / tb[..., 1].clamp(min=1e-30)
++xy_p = pb[..., 0] / pb[..., 1].clamp(min=1e-30)
++aniso = xy_p / xy_t.clamp(min=1e-30)
++dxy_t = tb[..., 2] / ((tb[..., 0] ** 2 + tb[..., 1] ** 2) / 2).sqrt().clamp(min=1e-30)
++dxy_p = pb[..., 2] / ((pb[..., 0] ** 2 + pb[..., 1] ** 2) / 2).sqrt().clamp(min=1e-30)
++dchk = dxy_p / dxy_t.clamp(min=1e-30)
++cols_d = ["e_dx", "e_dy", "e_dd", "x/y_t", "x/y_p", "aniso", "d/xy_p"]
++print("\nDirection check (Haar bands dx: change along x, dy: change along y, dd: diagonal)")
++for c, ch in enumerate(chans):
++    print(f"\n{ch}")
++    print("  level " + "".join(f"{h:>10}" for h in cols_d))
++    for lvl in range(L):
++        vals = [eb[c, lvl, 0], eb[c, lvl, 1], eb[c, lvl, 2], xy_t[c, lvl], xy_p[c, lvl],
++                aniso[c, lvl], dchk[c, lvl]]
++        print(f"  L{lvl}    " + "".join(f"{float(v):10.4f}" for v in vals))
++print("\nmean over channels")
++print("  level " + "".join(f"{h:>10}" for h in cols_d))
++for lvl in range(L):
++    vals = [eb[:, lvl, 0].mean(), eb[:, lvl, 1].mean(), eb[:, lvl, 2].mean(), xy_t[:, lvl].mean(),
++            xy_p[:, lvl].mean(), aniso[:, lvl].mean(), dchk[:, lvl].mean()]
++    print(f"  L{lvl}    " + "".join(f"{float(v):10.4f}" for v in vals))
++print("\naniso > 1: too much change along x (streaks along y, vertical on the map); < 1: along y.")
++print("Check the sign once on a map: streaks along the map's vertical should give aniso > 1.")
++
+ if acc_s is not None and n_smooth > 0:
+     ks = args.smooth_km
+     crps_s = acc_s["crps"] / n_smooth
