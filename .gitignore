@@ -242,3 +242,4 @@ config/*.yml
 *.py.bak2
 diagnose_target_coords.py
 /core.*
+/*.patch
