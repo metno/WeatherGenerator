@@ -1194,6 +1194,69 @@ def _haar_grid_offset(factor: int, enabled: bool, owner=None, stream_name: str =
     return random.randrange(factor), random.randrange(factor)
 
 
+def _haar_rotation_angle(prob: float, owner=None, stream_name: str = ""):
+    """
+    Random rotation angle (radians) of the gridded fields before the Haar transform, or
+    None. With probability `prob` per training step an angle is drawn uniformly in
+    [0, pi/2) (multiples of 90 degrees only swap or flip the Haar bands, which the CRPS
+    and the MSE do not see). The Haar blocks then have a random orientation relative to
+    the fields, so a pattern along any direction (e.g. streaks along one grid diagonal,
+    invisible to the axis-aligned bands) shows in the coefficients. Only while gradients
+    are on (training): validation is never rotated and stays comparable. Target and
+    members always get the same rotation (haar_random_rotation).
+    """
+    if prob <= 0.0 or not torch.is_grad_enabled():
+        return None
+    if owner is not None:
+        _key = f"_haar_rotation_reported_{stream_name}"
+        if not getattr(owner, _key, False):
+            setattr(owner, _key, True)
+            print(f"[{owner.__name__}] stream={stream_name}: random rotation of the fields "
+                  f"before the Haar transform with probability {prob:g} per training step "
+                  f"(angle uniform in 0..90 degrees; haar_random_rotation)")
+    if random.random() >= prob:
+        return None
+    return random.uniform(0.0, 0.5 * math.pi)
+
+
+def _rotate_grids(fields: list, vmask: torch.Tensor, theta: float):
+    """
+    Rotate gridded fields by the angle theta (radians) about the grid centre, bilinear,
+    onto a canvas large enough to hold the whole rotated grid (no cell is lost). The grid
+    spacing is assumed equal along x and y (true for the CARRA2 / MEPS grids).
+
+    fields: list of tensors (..., H, W) (gradients flow through the interpolation)
+    vmask : (..., H, W) validity (1 = valid, 0 = invalid), float or bool
+    Returns (rotated fields, rotated validity as bool). A rotated cell is valid only if
+    all source cells of its bilinear stencil are valid (conservative: no value is built
+    from invalid cells); everything outside the source grid is invalid.
+    """
+    H, W = fields[0].shape[-2], fields[0].shape[-1]
+    dev = fields[0].device
+    c, s = math.cos(theta), math.sin(theta)
+    Ho = int(math.ceil(abs(H * c) + abs(W * s)))
+    Wo = int(math.ceil(abs(W * c) + abs(H * s)))
+    yo = torch.arange(Ho, device=dev, dtype=torch.float32) - (Ho - 1) / 2.0
+    xo = torch.arange(Wo, device=dev, dtype=torch.float32) - (Wo - 1) / 2.0
+    Yo, Xo = torch.meshgrid(yo, xo, indexing="ij")
+    # output cell -> source position (inverse rotation), in source index units
+    xs = c * Xo + s * Yo + (W - 1) / 2.0
+    ys = -s * Xo + c * Yo + (H - 1) / 2.0
+    # normalised coordinates for grid_sample (align_corners=True: -1 / +1 = first / last cell)
+    grid = torch.stack([2.0 * xs / max(W - 1, 1) - 1.0, 2.0 * ys / max(H - 1, 1) - 1.0], dim=-1)
+    grid = grid.unsqueeze(0)                                                  # (1,Ho,Wo,2)
+
+    def _rot(f):
+        lead = f.shape[:-2]
+        x = f.reshape(1, -1, H, W).float()
+        y = F.grid_sample(x, grid, mode="bilinear", padding_mode="zeros", align_corners=True)
+        return y.reshape(*lead, Ho, Wo)
+
+    out = [_rot(f) for f in fields]
+    v_rot = _rot(vmask.float()) >= 1.0 - 1e-4
+    return out, v_rot
+
+
 def global_haar_wavelet_reshape_varweighted(
     target: torch.Tensor,
     pred: torch.Tensor,
@@ -1209,11 +1272,16 @@ def global_haar_wavelet_reshape_varweighted(
     level_start: int = 0,
     haar_random_shift: bool = False,
     level_norm: bool = False,
+    haar_random_rotation: float = 0.0,
 ):
     """
     Global 2D Haar wavelet MSE with inverse-variance spatial weighting.
     haar_random_shift: random offset of the Haar block lattice in training
     (see _haar_grid_offset).
+    haar_random_rotation: probability per training step of rotating target and prediction
+    by a random angle in [0, 90) degrees before the Haar transform (as in the Haar CRPS;
+    see _haar_rotation_angle). There is no diag_bands option here: the squared error is
+    unchanged by rotating the (LH, HL) pair, so diagonal bands would add nothing.
     level_norm: divide every level by s_l**2, the mean square of the target detail
     coefficients at that level (per sample and channel, over valid positions), and use
     var_weight_epsilon * s_l**2 in the weights. Puts all levels on the same footing
@@ -1378,6 +1446,24 @@ def global_haar_wavelet_reshape_varweighted(
 
     t_grid_raw = t_flat.view(ny, nx, num_channels)
     p_grid_raw = p_flat.view(ny, nx, num_channels)
+
+    # --- random rotation (training, optional): same rotation for target and prediction ---
+    _theta = _haar_rotation_angle(float(haar_random_rotation),
+                                  global_haar_wavelet_reshape_varweighted, stream_name)
+    if _theta is not None:
+        _vc0 = valid_cell.view(1, ny, nx).expand(num_channels, ny, nx)
+        if nan_grid_raw is not None:
+            _vc0 = _vc0 & ~nan_grid_raw.permute(2, 0, 1)
+        (_tr, _pr), _vr = _rotate_grids(
+            [t_grid_raw.permute(2, 0, 1), p_grid_raw.permute(2, 0, 1)], _vc0, _theta)
+        _pr = torch.where(_vr, _pr, _tr.detach())      # invalid: prediction = target
+        ny, nx = _tr.shape[-2], _tr.shape[-1]
+        t_grid_raw = _tr.permute(1, 2, 0)
+        p_grid_raw = _pr.permute(1, 2, 0)
+        # per-channel validity after rotation: every cell "in the grid", the invalid ones
+        # carried by the per-channel indicator (used by _valid_c below)
+        valid_cell = torch.ones(ny * nx, dtype=torch.bool, device=dev)
+        nan_grid_raw = ~_vr.permute(1, 2, 0)
 
     # --- pad to next multiple of 2^num_levels ---
     factor = 2 ** num_levels
@@ -2431,6 +2517,8 @@ def global_haar_wavelet_reshape_varweighted_crps(
     crps_alpha: float = 1.0,
     haar_random_shift: bool = False,
     level_norm: bool = False,
+    diag_bands: bool = False,
+    haar_random_rotation: float = 0.0,
 ):
     """
     Global 2D Haar wavelet kernel CRPS with inverse-variance spatial weighting.
@@ -2485,6 +2573,18 @@ def global_haar_wavelet_reshape_varweighted_crps(
                               dimensionless, so `normalization` is not applied to them;
                               only fully valid positions enter the weighted means (see
                               _haar_level_valid).
+        diag_bands          : also score the two diagonal bands D+ = (LH + HL)/sqrt(2) and
+                              D- = (LH - HL)/sqrt(2) (the axis bands rotated by 45 degrees;
+                              per 2x2 block the change along one grid diagonal and along the
+                              other). The axis bands cannot tell a pattern along one diagonal
+                              from one along the other (it only shows in the joint sign of LH
+                              and HL, which a per-coefficient CRPS does not see); D+ and D-
+                              do. The level loss is then the mean over 5 bands instead of 3.
+        haar_random_rotation: probability per training step of rotating target and members
+                              by a random angle in [0, 90) degrees (bilinear) before the Haar
+                              transform (see _haar_rotation_angle, _rotate_grids). Makes the
+                              loss see every orientation over the steps. 0 = off; never in
+                              validation.
 
     Returns:
         loss     : scalar
@@ -2558,6 +2658,15 @@ def global_haar_wavelet_reshape_varweighted_crps(
     t_var = (((t_g - t_mean.view(C, 1, 1)) ** 2) * vmask).sum(dim=(1, 2)) / (n_valid - 1)
     t_var = t_var.clamp(min=1e-8)
 
+    # --- random rotation (training, optional): same rotation for target and members ---
+    theta = _haar_rotation_angle(float(haar_random_rotation), _self, stream_name)
+    if theta is not None:
+        (t_g, p_g), valid = _rotate_grids([t_g, p_g], valid, theta)
+        ny, nx = t_g.shape[-2], t_g.shape[-1]
+        # rotated invalid cells (outside the grid, or built from an invalid cell): every
+        # member equals the target -> loss-neutral, as above
+        p_g = torch.where(valid.unsqueeze(0), p_g, t_g.detach().unsqueeze(0))
+
     # --- offset (training, optional) and pad to a multiple of 2**num_levels ---
     # zeros in both target and members: loss-neutral
     factor = 2**num_levels
@@ -2597,15 +2706,21 @@ def global_haar_wavelet_reshape_varweighted_crps(
             else:
                 inv_var_weight = 1.0 / (local_var + var_weight_epsilon)
             w_sum = inv_var_weight.sum(dim=(1, 2)).clamp(min=1e-8)          # (C,)
+            bands = [(t_LH, p_LH), (t_HL, p_HL), (t_HH, p_HH)]
+            if diag_bands:
+                r2 = 2 ** -0.5
+                bands += [((t_LH + t_HL) * r2, (p_LH + p_HL) * r2),
+                          ((t_LH - t_HL) * r2, (p_LH - p_HL) * r2)]
+            n_bands = float(len(bands))
             band = 0.0
-            for t_b, p_b in ((t_LH, p_LH), (t_HL, p_HL), (t_HH, p_HH)):
+            for t_b, p_b in bands:
                 band = band + (
                     _crps_pointwise_mixed(t_b, p_b, alpha) * inv_var_weight
                 ).sum(dim=(1, 2)) / w_sum
             if level_norm:
-                level_norm_loss = level_norm_loss + lw[lvl] * band / (3.0 * s2.sqrt())
+                level_norm_loss = level_norm_loss + lw[lvl] * band / (n_bands * s2.sqrt())
             else:
-                level_loss = level_loss + lw[lvl] * band / 3.0
+                level_loss = level_loss + lw[lvl] * band / n_bands
         t_field, p_field = t_LL, p_LL
 
     # optional CRPS on the coarsest approximation band (large-scale content)
