@@ -1334,7 +1334,7 @@ class Model(torch.nn.Module):
             )
 
         nq = self.cf.ae_local_num_queries
-        radius_factor = float(self.cf.get("decoder_radial_radius_factor", 1.15))
+        radius_factor = float(self.cf.get("decoder_radial_radius_factor", 1.05))
         dev = p_r3.device
 
         if tokens_lvl is None:

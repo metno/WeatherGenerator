@@ -277,3 +277,55 @@ def test_radial_cross_attention_fallback_and_chunk_invariance():
         p_r3=p_r3,
     )
     assert torch.allclose(out_full, out_chunked, atol=1e-6)
+
+
+def test_radial_cross_attention_longitude_equivariant():
+    """Rotating (p, kv_centres) in longitude leaves radial cross-attention unchanged."""
+    torch.manual_seed(2)
+    dim_q, dim_kv, num_heads = 16, 32, 4
+    x_q = torch.randn(4, dim_q)
+    x_kv = torch.randn(9, dim_kv)
+    p_r3 = torch.tensor(
+        [[0.5, 0.2, 0.84], [0.48, 0.22, 0.85], [0.51, 0.19, 0.84], [0.49, 0.21, 0.85]],
+        dtype=torch.float32,
+    )
+    p_r3 = p_r3 / p_r3.norm(dim=-1, keepdim=True)
+    kv_centres = p_r3[0:1] + 0.03 * torch.randn(1, 9, 3)
+    kv_centres = kv_centres / kv_centres.norm(dim=-1, keepdim=True)
+    kv_radii = torch.full((1, 9), 0.15, dtype=torch.float32)
+    kv_valid = torch.ones((1, 9), dtype=torch.bool)
+    seg_of_pt = torch.zeros(4, dtype=torch.long)
+
+    attn = MultiCrossAttentionHeadVarlen(
+        dim_embed_q=dim_q,
+        dim_embed_kv=dim_kv,
+        num_heads=num_heads,
+        with_flash=False,
+        attention_dtype=torch.float32,
+        radial_window="wendland",
+        radial_rel_pos=True,
+    )
+    out0 = attn(
+        x_q,
+        x_kv,
+        kv_centres=kv_centres,
+        kv_radii=kv_radii,
+        kv_valid=kv_valid,
+        seg_of_pt=seg_of_pt,
+        p_r3=p_r3,
+    )
+
+    # Rotate around the z-axis (pure longitude shift by 73 degrees)
+    ang = math.radians(73.0)
+    c, s = math.cos(ang), math.sin(ang)
+    rot_z = torch.tensor([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float32)
+    out1 = attn(
+        x_q,
+        x_kv,
+        kv_centres=kv_centres @ rot_z.T,
+        kv_radii=kv_radii,
+        kv_valid=kv_valid,
+        seg_of_pt=seg_of_pt,
+        p_r3=p_r3 @ rot_z.T,
+    )
+    assert torch.allclose(out0, out1, atol=1e-5)

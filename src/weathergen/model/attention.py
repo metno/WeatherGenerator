@@ -320,6 +320,37 @@ def compute_radial_window(r_over_rad: torch.Tensor, window_type: str) -> torch.T
     )
 
 
+def _local_tangent_rel_pos(
+    p_r3: torch.Tensor,
+    kv_centres: torch.Tensor,
+    rad_safe: torch.Tensor,
+    r_over_rad: torch.Tensor,
+) -> torch.Tensor:
+    """Project (p - c_i) / R onto the smooth local (east, north) tangent frame at p_r3.
+
+    Returns shape ``(C, K, 3)`` with ``(d_east, d_north, r / R)`` — longitude-equivariant and
+    independent of HEALPix cell orientation.
+    """
+    p = p_r3.float()
+    px, py, pz = p[:, 0], p[:, 1], p[:, 2]
+    rho = torch.hypot(px, py)
+    pole = rho < 1e-6
+    rho_safe = torch.where(pole, torch.ones_like(rho), rho)
+    e_east = torch.stack(
+        [
+            torch.where(pole, torch.zeros_like(px), -py / rho_safe),
+            torch.where(pole, torch.ones_like(py), px / rho_safe),
+            torch.zeros_like(pz),
+        ],
+        dim=-1,
+    )
+    e_north = torch.cross(p, e_east, dim=-1)
+    diff = p.unsqueeze(1) - kv_centres.float()
+    d_east = (diff * e_east.unsqueeze(1)).sum(dim=-1) / rad_safe
+    d_north = (diff * e_north.unsqueeze(1)).sum(dim=-1) / rad_safe
+    return torch.stack([d_east, d_north, r_over_rad.clamp(max=2.0)], dim=-1)
+
+
 class MultiCrossAttentionHeadVarlen(torch.nn.Module):
     def __init__(
         self,
@@ -393,9 +424,9 @@ class MultiCrossAttentionHeadVarlen(torch.nn.Module):
 
         self.rel_pos_bias = None
         if self.radial_window is not None and radial_rel_pos:
-            # Continuous directional + radial relative position bias per attention head
+            # Continuous local tangent-frame (d_east, d_north, r/R) bias per attention head
             self.rel_pos_bias = torch.nn.Sequential(
-                torch.nn.Linear(4, 32),
+                torch.nn.Linear(3, 32),
                 torch.nn.SiLU(),
                 torch.nn.Linear(32, num_heads),
             )
@@ -468,10 +499,8 @@ class MultiCrossAttentionHeadVarlen(torch.nn.Module):
                 logits = self.softcap * torch.tanh(logits / self.softcap)
 
             if self.rel_pos_bias is not None:
-                rel_in = torch.cat(
-                    [diff / rad_safe.unsqueeze(-1), r_over_rad.clamp(max=2.0).unsqueeze(-1)],
-                    dim=-1,
-                )
+                with torch.autocast(device_type=p.device.type, enabled=False):
+                    rel_in = _local_tangent_rel_pos(p, c, rad_safe, r_over_rad)
                 bias = (
                     self.rel_pos_bias(rel_in.to(self.rel_pos_bias[0].weight.dtype))
                     .float()
