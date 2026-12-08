@@ -1334,7 +1334,12 @@ class Model(torch.nn.Module):
             )
 
         nq = self.cf.ae_local_num_queries
-        radius_factor = float(self.cf.get("decoder_radial_radius_factor", 1.05))
+        radius_factor = float(self.cf.get("decoder_radial_radius_factor", 1.0))
+        if radius_factor < 0.75:
+            raise ValueError(
+                f"decoder_radial_radius_factor must be >= 0.75 to guarantee 1-ring coverage "
+                f"(worst-case nearest ring centre is ~0.735 h), got {radius_factor}."
+            )
         dev = p_r3.device
 
         if tokens_lvl is None:

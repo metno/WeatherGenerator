@@ -141,16 +141,18 @@ def test_radial_window_endpoints(window):
 
 @pytest.mark.parametrize("window", ["wendland", "cosine"])
 def test_radial_cross_attention_continuous_across_healpix_edge(window):
-    """Two points separated by epsilon across a cell edge must decode almost identically."""
+    """Two points separated by epsilon across an hl8 cell edge must decode almost identically."""
     torch.manual_seed(0)
-    hl = 4
+    hl = 8
     nside = 2**hl
     ncells = 12 * nside * nside
-    verts_c, _ = healpix_verts_rots(hl, 0.5, 0.5)
-    verts_c = verts_c.float()  # (ncells, 3)
 
-    # Pick a mid-latitude cell A and one of its immediate edge-sharing neighbours B
-    cell_a = 100
+    # Pick a MEPS-latitude cell A and one of its immediate edge-sharing neighbours B
+    cell_a = int(
+        hp.lonlat_to_healpix(
+            10.0 * hp.core.u.deg, 60.0 * hp.core.u.deg, nside=nside, order="nested"
+        )
+    )
     nb_a = [int(x) for x in hp.neighbours(cell_a, nside=nside, order="nested") if x >= 0]
     cell_b = nb_a[0]
     nb_b = [int(x) for x in hp.neighbours(cell_b, nside=nside, order="nested") if x >= 0]
@@ -162,30 +164,52 @@ def test_radial_cross_attention_continuous_across_healpix_edge(window):
         ring_a.append(cell_a)
     while len(ring_b) < 9:
         ring_b.append(cell_b)
-    rings = torch.tensor([ring_a, ring_b], dtype=torch.long)  # (2, 9)
+
+    # Compact local table over only the unique cells in ring_a U ring_b
+    uniq = sorted(set(ring_a) | set(ring_b))
+    to_local = {c: i for i, c in enumerate(uniq)}
+    lon_u, lat_u = hp.healpix_to_lonlat(np.array(uniq), nside=nside, order="nested")
+    theta_u = np.pi / 2.0 - lat_u.rad
+    phi_u = lon_u.rad
+    verts_u = torch.tensor(
+        np.stack(
+            [
+                np.sin(theta_u) * np.cos(phi_u),
+                np.sin(theta_u) * np.sin(phi_u),
+                np.cos(theta_u),
+            ],
+            axis=-1,
+        ),
+        dtype=torch.float32,
+    )
+
+    rings = torch.tensor(
+        [[to_local[c] for c in ring_a], [to_local[c] for c in ring_b]], dtype=torch.long
+    )  # (2, 9)
     kv_valid = torch.ones((2, 9), dtype=torch.bool)
     kv_valid[:, 1:] = rings[:, 1:] != rings[:, :1]
 
     # Midpoint on the shared edge between A and B, perturbed by +/- eps
-    mid = verts_c[cell_a] + verts_c[cell_b]
+    va, vb = verts_u[to_local[cell_a]], verts_u[to_local[cell_b]]
+    mid = va + vb
     mid = mid / mid.norm()
-    tangent = verts_c[cell_b] - verts_c[cell_a]
+    tangent = vb - va
     tangent = tangent / tangent.norm()
-    eps = 1e-4
+    eps = 1e-5
     p1 = mid - eps * tangent
     p1 = p1 / p1.norm()
     p2 = mid + eps * tangent
     p2 = p2 / p2.norm()
     p_r3 = torch.stack([p1, p2], dim=0)  # (2, 3)
 
-    # Global latent field on all cells (same underlying latent state, read through A's vs B's ring)
+    # Same underlying latent state on uniq cells, read through A's vs B's 1-ring
     dim_q, dim_kv, num_heads = 32, 64, 4
-    latents_all = torch.randn(ncells, dim_kv, requires_grad=True)
-    x_kv = latents_all[rings].reshape(-1, dim_kv)
-    kv_centres = verts_c[rings]  # (2, 9, 3)
+    latents_u = torch.randn(len(uniq), dim_kv, requires_grad=True)
+    x_kv = latents_u[rings].reshape(-1, dim_kv)
+    kv_centres = verts_u[rings]  # (2, 9, 3)
 
-    h_l = math.sqrt(4.0 * math.pi / (12.0 * (4**hl)))
-    kv_radii = torch.full((2, 9), 1.05 * h_l, dtype=torch.float32)
+    h_l = math.sqrt(4.0 * math.pi / ncells)
+    kv_radii = torch.full((2, 9), 1.0 * h_l, dtype=torch.float32)
     seg_of_pt = torch.tensor([0, 1], dtype=torch.long)
 
     # Identical continuous query + continuous aux at p1 and p2 (difference only O(eps))
@@ -216,14 +240,14 @@ def test_radial_cross_attention_continuous_across_healpix_edge(window):
     )
     assert out.shape == (2, dim_q)
     assert torch.isfinite(out).all()
-    # Crossing the HEALPix boundary with different 1-rings produces an O(eps) change, not O(1)
+    # Crossing the hl8 boundary with different 1-rings produces an O(eps) change, not O(1)
     max_diff = (out[0] - out[1]).abs().max().item()
     assert max_diff < 5e-3, f"Unexpected boundary jump ({window}): max_diff={max_diff}"
 
     # Verify clean backward pass with no NaNs even though outer keys have log_w = -inf
     out.sum().backward()
     assert torch.isfinite(x_q.grad).all()
-    assert torch.isfinite(latents_all.grad).all()
+    assert torch.isfinite(latents_u.grad).all()
     for p in attn.parameters():
         if p.grad is not None:
             assert torch.isfinite(p.grad).all()
