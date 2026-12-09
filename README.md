@@ -23,6 +23,24 @@ More details coming soon. Please open an issue if you are interested in using th
 The model is currently being developed by the WeatherGenerator Consortium. If you want to
 engage, you are encouraged to contact us first by opening an issue on Github.
 
+# HEALPix cell picker website
+
+The standalone [HEALPix cell picker](packages/latent_decoder/README.md#pick-cells-interactively)
+can run on Render without installing the model training stack or accessing hindcast data.
+
+1. Commit and push the picker package and [render.yaml](render.yaml) to a repository
+  and branch you can connect to Render (a fork is fine).
+2. In [Render](https://dashboard.render.com/), choose **New → Blueprint**, connect
+  that repository, and select the branch containing the picker. Leave the Blueprint
+  path at its default, `render.yaml`.
+3. Review the **Free** Python service and deploy. Open the HTTPS URL shown by Render
+  once the deployment is healthy.
+
+The Blueprint uses Gunicorn, binds to Render's assigned port, and installs only the
+picker dependencies. Visitor selections stay in their own browser sessions. Free
+services can sleep when idle; see the [deployment notes](packages/latent_decoder/README.md#publish-the-picker-on-render)
+for details and a production smoke test.
+
 # Development guidelines
 
 The [main branch](https://github.com/ecmwf/WeatherGenerator/tree/main) is the most stable version. If you are running experiments, you should use this branch.

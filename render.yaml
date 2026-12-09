@@ -1,0 +1,20 @@
+# Default Blueprint for the standalone HEALPix cell picker.
+# Keep service settings in sync with packages/latent_decoder/render.yaml.
+services:
+  - type: web
+    name: weathergen-cell-picker
+    runtime: python
+    plan: free
+    region: frankfurt
+    rootDir: packages/latent_decoder
+    buildCommand: >-
+      pip install -r requirements-picker.txt &&
+      PYTHONPATH=src python -m unittest discover -s tests -p test_picker_deployment.py -v
+    startCommand: >-
+      gunicorn --chdir src
+      'weathergen.latent_decoder.pick_cells:create_server()'
+      --bind 0.0.0.0:$PORT --workers 1 --threads 2 --timeout 120
+    healthCheckPath: /
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.11"

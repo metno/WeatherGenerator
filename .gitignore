@@ -197,6 +197,8 @@ bar
 *.nc
 *.npz
 *.json
+# Required offline basemap for the standalone HEALPix cell picker.
+!packages/latent_decoder/src/weathergen/latent_decoder/data/land_50m.json
 *.zarr/
 ~$images.pptx
 test.py

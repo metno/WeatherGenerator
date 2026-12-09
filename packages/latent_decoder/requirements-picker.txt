@@ -1,0 +1,7 @@
+# Picker-only production environment, independent of the decoder training stack.
+numpy==2.5.5
+astropy==8.0.3
+astropy-healpix==2.0.1
+dash==4.5.2
+plotly==7.2.0
+gunicorn==27.0.1
