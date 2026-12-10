@@ -1,0 +1,54 @@
+# (C) Copyright 2025 WeatherGenerator contributors.
+#
+# This software is licensed under the terms of the Apache Licence Version 2.0
+# which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# ---------------------------------------------------------------------------------------
+# Probabilistic latent downscaler: ENSEMBLE INFERENCE (operational path)
+# ---------------------------------------------------------------------------------------
+#   inference --from-run-id DEC_RUN --config config/latent_downscaling/inference_ensemble.yml
+#
+# DEC_RUN = a stage-4 run (fine-tuned decoder, or variant A: assembled without training).
+# It contains everything the ensemble needs: student encoders, the kept JEPA predictor
+# (latent_adapter), the flow and the CARRA2 decoder; the flow statistics are found next to
+# its checkpoints (error if missing). Nothing of the CARRA2 ENCODER is loaded: no
+# FrozenTeacher, no flow-matching loss, no latent targets. The model reads ERA5 + SEVIRI +
+# AVHRR only; the ensemble is computed from them alone.
+#
+# CARRA2 in the data loader: the decoder needs the CARRA2 target GRID (coordinates), and the
+# output writer of this branch needs one LossPhysical term (it writes predictions together
+# with targets). Both come from the CARRA2 stream (diagnostic, decode only). Its values do
+# not enter the model; for dates without CARRA2 a coordinates-only target reader would be
+# needed (not part of this branch).
+#
+# Retrospective evaluation against CARRA2, incl. the latent scores (crps_flow vs the
+# Gaussian baseline): inference --from-run-id FLOW_RUN with stage3_latent_flow.yml
+# (FrozenTeacher present), or DEC_RUN with this file (physical CRPS / ensemble-mean MSE).
+# ---------------------------------------------------------------------------------------
+
+test_config:
+  # test period (adapt)
+  start_date: 2024-01-01T00:00
+  end_date: 2024-06-30T18:00
+  samples_per_mini_epoch: 728
+  shuffle: false
+  validate_with_ema:
+    enabled: false
+  output:
+    num_samples: 728          # samples written (ensemble members x points x channels each)
+    normalized_samples: false
+    streams: [CARRA2]
+  losses:
+    # needed by the output writer; with CARRA2 values also gives physical scores
+    physical:
+      type: LossPhysical
+      weight: 1.0
+      loss_fcts:
+        kernel_crps: {weight: 1.0}
+        mse: {weight: 1.0}
+
+latent_flow:
+  sampler:
+    num_members: 16           # ensemble size of the inference
+    member_chunk: 1
+    num_steps: 16

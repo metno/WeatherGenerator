@@ -33,6 +33,7 @@ to the outermost (the order in which the constructors run):
   _PairOperator ("linear")    : down_proj / up_proj weights -> 0
   TargetPredictionEngine      : pos_embed -> 0
   MultiLevelLatentPredictor   : proj_out -> 0 with `residual` (identity at init)
+  Linear with _wg_zero_init   : -> 0 (latent flow: adaLN-Zero modulation, output layer)
 
 The learnable cell queries (q_cells) are handled by the encoder (reset_q_cells /
 initial_q_cells), ModelParams are rebuilt from the config.
@@ -121,6 +122,11 @@ def _reinit_parameter(modules: dict[str, nn.Module], key: str, done_owners: set)
 
     if isinstance(owner, TargetPredictionEngine) and pname == "pos_embed":
         owner.pos_embed.zero_()
+        return True
+
+    # layers flagged zero-init by their constructor (latent flow: adaLN-Zero, output)
+    if getattr(owner, "_wg_zero_init", False):
+        nn.init.zeros_(getattr(owner, pname))
         return True
 
     # overrides by the enclosing modules, innermost first

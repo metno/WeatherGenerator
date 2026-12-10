@@ -18,8 +18,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
-
 from weathergen.common.config import Config
+
 from weathergen.datasets.batch import ModelBatch
 from weathergen.datasets.domain import Domain
 from weathergen.datasets.domain_pyramid import build_domain_pyramid, latent_dim_embed
@@ -45,6 +45,7 @@ from weathergen.model.latent_adapter import (
     resolve_latent_adapter,
 )
 from weathergen.model.latent_cascade import LatentCascade
+from weathergen.model.latent_flow import LatentFlowMatcher, latent_flow_cfg
 from weathergen.model.latent_predictor import (
     MultiLevelLatentPredictor,
     cell_xyz,
@@ -498,6 +499,10 @@ class Model(torch.nn.Module):
         # latent downscaler, stage 3: the kept stage-2 predictor (model/latent_adapter.py)
         self.latent_adapter = None
         self.latent_adapter_correction: dict = {}
+        # probabilistic latent downscaler: Flow Matching on latent residuals
+        # (model/latent_flow.py; created last in create(), None without `latent_flow`)
+        self.latent_flow: LatentFlowMatcher | None = None
+        self._flow_training_without_physical = False
 
     def _create_latent_pred_head(
         self, global_cfg, name, loss_cfg, use_class_token, use_patch_token
@@ -543,9 +548,15 @@ class Model(torch.nn.Module):
                 cells_xyz=xyz,
                 num_aux_tokens=self.num_aux_tokens,
                 num_deep_targets=num_deep,
+                deep_final_identity=self._deep_final_identity(),
             )
         else:
             assert False, f"Unknown latent prediction head type {loss_cfg['head']}"
+
+    def _deep_final_identity(self) -> bool:
+        """deep_ssl.final_identity: the final representation is supervised unprojected."""
+        ds = self.cf.training_config.get("deep_ssl", None) or {}
+        return bool(ds.get("enabled", False)) and bool(ds.get("final_identity", False))
 
     def encoder_deep_taps(self) -> list[str]:
         """Deep SSL taps in canonical order (the final latent not included)."""
@@ -898,12 +909,68 @@ class Model(torch.nn.Module):
             self.deep_ssl_level_projections = nn.ModuleDict(
                 {
                     "JEPA": nn.ModuleList(
-                        [nn.Linear(out_dim, out_dim, bias=False) for _ in range(num)]
+                        [
+                            nn.Identity()
+                            if self._deep_final_identity() and k == num - 1
+                            else nn.Linear(out_dim, out_dim, bias=False)
+                            for k in range(num)
+                        ]
                     )
                 }
             )
 
+        # probabilistic latent downscaler (Flow Matching on latent residuals). Created LAST:
+        # every other module is constructed with the same random draws as without it.
+        if latent_flow_cfg(cf) is not None:
+            self.create_latent_flow()
+
         return self
+
+    def create_latent_flow(self) -> None:
+        """
+        Flow Matching head of the latent downscaler (model/latent_flow.py). The residual
+        lives in the latent the predictor maps to: the kept predictor (latent_adapter) or
+        the multi-level JEPA predictor of a frozen-teacher run.
+        """
+        cfg = latent_flow_cfg(self.cf)
+        level = int(cfg["level"]) if cfg["level"] is not None else self.healpix_level
+        assert level in self.domain_pyramid.levels, f"latent_flow: no latent level {level}"
+        if self.latent_adapter is not None:
+            assert level in self.latent_adapter.replace_levels, (
+                f"latent_flow: level {level} is not replaced by the latent_adapter"
+            )
+            dim_latent = self.latent_adapter.head.proj_out[str(level)].out_features
+        else:
+            head = self.latent_heads["JEPA"] if self.latent_heads is not None else None
+            assert isinstance(head, MultiLevelLatentPredictor), (
+                "latent_flow needs the JEPA predictor (head multilevel_transformer) or a "
+                "latent_adapter"
+            )
+            assert str(level) in head.proj_out, f"latent_flow: JEPA does not predict hl{level}"
+            assert self.ssl_ml is not None and self.ssl_ml["target_norm"] == "none", (
+                "latent_flow: use JEPA target_norm: none (the residual is taken in the raw "
+                "latent of the frozen CARRA2 encoder, which its decoder reads)"
+            )
+            dim_latent = head.proj_out[str(level)].out_features
+        ds = self.cf.training_config.get("deep_ssl", None) or {}
+        if ds.get("enabled", False) and not ds.get("final_identity", False):
+            raise ValueError(
+                "latent_flow with deep SSL needs deep_ssl.final_identity: true, and a JEPA "
+                "checkpoint trained (or fine-tuned) with it: with the projected deep-SSL "
+                "architecture the loss supervises a projection of the predictor output, not "
+                "the latent the flow and the decoder use"
+            )
+        dim_student = self.encoder.dims_embed[level]
+        dom = self.domain_pyramid.domain(level)
+        xyz = cell_xyz(*dom.centres_lonlat())
+        self.latent_flow = LatentFlowMatcher(
+            cfg, level, dim_latent, dim_student, xyz, cell_ids=dom.active_cells
+        )
+        # flow training (stage 3) without a physical training loss: no decoding in training
+        types = [v.get("type", None) for v in self.cf.training_config.losses.values()]
+        self._flow_training_without_physical = (
+            "LossLatentFlow" in types and "LossPhysical" not in types
+        )
 
     def _jepa_out_dim(self, cf) -> int:
         """Output size of the single-level JEPA head (loss config out_dim)."""
@@ -940,6 +1007,8 @@ class Model(torch.nn.Module):
         """Non-persistent buffers of the multi-level JEPA predictor (after to_empty, FSDP)."""
         for module in self._multilevel_predictors():
             module.rebuild_buffers(device)
+        if self.latent_flow is not None:
+            self.latent_flow.rebuild_buffers(device)
 
     def latent_cascades(self) -> list[LatentCascade]:
         """The latent cascades of a multi-resolution latent (empty for one level)."""
@@ -1044,6 +1113,9 @@ class Model(torch.nn.Module):
                 ("Forecast cascade", self.forecast_cascade),
             ):
                 print(f"  {name}: {get_num_parameters(cascade):,}")
+        if self.latent_flow is not None:
+            n_flow = get_num_parameters(self.latent_flow)
+            print(f" Latent flow (hl{self.latent_flow.level}, trainable): {n_flow:,}")
         print("-----------------")
 
     def tokens_to_latent_state(self, tokens_post_norm, tokens) -> LatentState:
@@ -1058,13 +1130,17 @@ class Model(torch.nn.Module):
             z_pre_norm=tokens,
         )
 
-    def forward(self, model_params: ModelParams, batch: ModelBatch) -> ModelOutput:
+    def forward(
+        self, model_params: ModelParams, batch: ModelBatch, flow_target=None
+    ) -> ModelOutput:
         """Forward pass of the model
 
         Tokens are processed through the model components, which were defined in the create method.
         Args:
             model_params : Query and embedding parameters
             batch
+            flow_target : latent downscaler with Flow Matching only: (Z, valid) of the frozen
+                CARRA2 teacher in student-sample order (train/trainer.py), else None
         Returns:
             A list containing all prediction results
         """
@@ -1138,9 +1214,21 @@ class Model(torch.nn.Module):
                 dec_tokens = dec_lvl[self.healpix_level]
                 if tokens_lvl is None:
                     dec_lvl = None
-            output = self.predict_decoders(
-                model_params, step, dec_tokens, batch, output, tokens_lvl=dec_lvl
+            # the latent flow replaces the deterministic decoding by its ensemble (or, in its
+            # statistics pass, needs no decoding at all)
+            flow_replaces = (
+                self.latent_flow is not None
+                and step == 0
+                and (
+                    self.latent_flow.collecting_stats
+                    or self.latent_flow.decodes(self.training)
+                    or (self.training and self._flow_training_without_physical)
+                )
             )
+            if not flow_replaces:
+                output = self.predict_decoders(
+                    model_params, step, dec_tokens, batch, output, tokens_lvl=dec_lvl
+                )
             # latent predictions (raw and with SSL heads)
             output = self.predict_latent(
                 model_params,
@@ -1152,13 +1240,149 @@ class Model(torch.nn.Module):
                 intermediates=ssl_intermediates,
             )
             # latent downscaler: decode the JEPA prediction with the frozen decoder
-            if self.latent_decoder is not None and step == 0:
+            if self.latent_decoder is not None and step == 0 and not flow_replaces:
                 pred = output.get_latent_prediction(step).get("JEPA", None)
                 if pred is not None:
                     output = self.latent_decoder.decode(
                         step, pred, batch, output, self.num_aux_tokens, self.training
                     )
+            # probabilistic latent downscaler: Flow Matching on the latent residual
+            if self.latent_flow is not None and step == 0:
+                output = self.latent_flow_step(
+                    model_params,
+                    step,
+                    batch,
+                    output,
+                    tokens,
+                    tokens_lvl,
+                    dec_lvl,
+                    flow_target,
+                    dec_tokens=dec_tokens,
+                )
 
+        return output
+
+    def latent_flow_step(
+        self,
+        model_params,
+        step,
+        batch,
+        output,
+        tokens,
+        tokens_lvl,
+        dec_lvl,
+        flow_target,
+        dec_tokens=None,
+    ) -> ModelOutput:
+        """
+        Flow Matching on the latent residual Z - Z_hat (model/latent_flow.py).
+
+        Z_hat: output of the kept predictor (latent_adapter) or of the JEPA predictor,
+        H: the student's latent tokens of the same level (conditioning).
+          * residual statistics pass (trainer): accumulate Z - Z_hat, nothing else
+          * Z given (frozen teacher): Flow Matching regression pair -> output.latent["latent_flow"]
+          * sampling (validation / inference, or training with decode.during_training):
+            members Z^(m) = Z_hat + mu + s R^(m), decoded to physical space; the physical
+            prediction of the decoded streams becomes the ensemble (M, points, channels)
+        """
+        flow = self.latent_flow
+        cfg = flow.cfg
+        lvl = flow.level
+        aux = self.num_aux_tokens
+        if self.latent_adapter is not None:
+            # decoder input with the predictor output (single level: dec_tokens)
+            if dec_lvl is not None:
+                src = dec_lvl
+            else:
+                src = {self.healpix_level: dec_tokens if dec_tokens is not None else tokens}
+            y_hat = src[lvl][:, aux:]
+        else:
+            pred = output.get_latent_prediction(step).get("JEPA", None)
+            assert isinstance(pred, dict) and lvl in pred, "latent_flow: no JEPA prediction"
+            y_hat = pred[lvl]
+        y_hat = y_hat.detach()
+        h = None
+        if cfg["condition_on_student"]:
+            h = (tokens_lvl[lvl] if tokens_lvl is not None else tokens)[:, aux:].detach()
+
+        z, valid = flow_target if flow_target is not None else (None, None)
+        if flow.collecting_stats:
+            assert z is not None, "latent_flow: the statistics pass needs the teacher latent"
+            flow.accumulate_stats(z, y_hat, valid, h)
+            return output
+
+        terms = {}
+        if z is not None:
+            terms = flow.training_terms(z, y_hat, h, valid)
+
+        dec = cfg["decode"]
+        sample = (not self.training and cfg["sampler"]["num_members"] > 0) or (
+            self.training and dec["during_training"]
+        )
+        if sample:
+            num = dec["num_members_train"] if self.training else cfg["sampler"]["num_members"]
+            r_members = flow.sample(y_hat, h, num_members=num)
+            if z is not None and not self.training:
+                terms["diagnostics"] = flow.diagnostics(z, y_hat, valid, r_members)
+            if flow.decodes(self.training):
+                z_members = flow.to_latent(y_hat, r_members).to(y_hat.dtype)
+                output = self._decode_latent_members(
+                    model_params, step, batch, output, z_members, tokens, tokens_lvl, dec_lvl
+                )
+        if terms:
+            output.add_latent_prediction(step, "latent_flow", terms)
+        return output
+
+    def _decode_latent_members(
+        self, model_params, step, batch, output, z_members, tokens, tokens_lvl, dec_lvl
+    ) -> ModelOutput:
+        """
+        Decode latent members (B, M, N, D) at the flow level; the physical predictions of the
+        decoded streams become (M, points, channels) per sample. Decoder: the frozen decoder
+        of `latent_decoder` if attached, else the model's own decoders (trainable, e.g.
+        decoder fine-tuning on generated latents).
+        """
+        lvl = self.latent_flow.level
+        aux = self.num_aux_tokens
+        members = []
+        for m in range(z_members.shape[1]):
+            zm = z_members[:, m]
+            tmp = ModelOutput(len(output.physical))
+            if self.latent_decoder is not None:
+                tmp = self.latent_decoder.decode(step, {lvl: zm}, batch, tmp, aux, False)
+            else:
+                base = dict(dec_lvl if dec_lvl is not None else (tokens_lvl or {}))
+                if not base:
+                    base = {self.healpix_level: tokens}
+                pad = torch.zeros(
+                    (zm.shape[0], aux, zm.shape[-1]), dtype=zm.dtype, device=zm.device
+                )
+                base[lvl] = torch.cat([pad, zm], dim=1)
+                multi = tokens_lvl is not None
+                tmp = self.predict_decoders(
+                    model_params,
+                    step,
+                    base[self.healpix_level],
+                    batch,
+                    tmp,
+                    tokens_lvl=base if multi else None,
+                )
+            for stream, per_sample in tmp.physical[step].items():
+                for p in per_sample:
+                    # one physical prediction per generated latent: an ensemble head
+                    # (ens_size > 1) would multiply the ensemble size unnoticed
+                    if p.numel() > 0 and p.shape[0] != 1:
+                        raise ValueError(
+                            f"latent_flow: the {stream} decoder returns {p.shape[0]} "
+                            "predictions per latent; use pred_head.ens_size: 1"
+                        )
+            members.append(tmp.physical[step])
+        for stream in members[0]:
+            per_sample = [
+                torch.cat([mem[stream][i] for mem in members], dim=0)
+                for i in range(len(members[0][stream]))
+            ]
+            output.add_physical_prediction(step, stream, tuple(per_sample))
         return output
 
     def forecast_levels(self, model_params, tokens_lvl: dict, step: int) -> dict:

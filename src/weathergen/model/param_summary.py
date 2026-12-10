@@ -78,6 +78,8 @@ def classify(name: str, finest: int | None) -> tuple[str, str]:
 
     if top == "latent_adapter":
         return "adapter", "latent adapter (kept stage-2 predictor)"
+    if top == "latent_flow":
+        return "flow", "latent flow matching (velocity transformer)"
 
     if top in ("embed_target_coords", "target_token_engines", "pred_heads") and len(parts) > 1:
         return "decoders", parts[1]
@@ -104,6 +106,7 @@ _GROUPS = [
     ("encoder", "Encoder"),
     ("processor", "Processor (forecast)"),
     ("adapter", "Latent adapter"),
+    ("flow", "Latent flow (generative)"),
     ("decoders", "Decoders"),
     ("ssl", "SSL heads (training only)"),
     ("other", "Other"),

@@ -88,6 +88,14 @@ class LossLatentSSLStudentTeacher(LossModuleBase):
             "multilevel_transformer); DINO / iBOT use the final representation only"
         )
         self.jepa_level_weights = {}
+        # distance of the multi-level JEPA / context loss: l1 (default, V-JEPA) or mse
+        # (regression to the conditional mean, e.g. for a latent residual model on top)
+        self.jepa_distance = (
+            str(jepa_conf.get("distance", "l1")).lower() if jepa_conf is not None else "l1"
+        )
+        assert self.jepa_distance in ("l1", "mse"), f"JEPA distance {self.jepa_distance!r}"
+        if self.jepa_distance != "l1":
+            assert self.jepa_ml, "JEPA distance mse is implemented for multilevel_transformer"
         if self.jepa_ml:
             self.jepa_level_weights = {
                 int(k): float((v or {}).get("weight", 1.0)) for k, v in jepa_conf.levels.items()
@@ -271,7 +279,7 @@ class LossLatentSSLStudentTeacher(LossModuleBase):
             for k, (a_k, s_x, t_x) in enumerate(zip(rep_w, s_reps[lvl], t_reps[lvl], strict=True)):
                 s_x = s_x[sidx]
                 t_x = t_x[tidx].to(s_x.dtype)
-                l_j, per_s = _masked_l1_per_sample(s_x, t_x, m_jepa)
+                l_j, per_s = _masked_l1_per_sample(s_x, t_x, m_jepa, metric=self.jepa_distance)
                 term = weight_jepa * l_j
                 jepa_lvl += a_k * l_j.item()
                 if k == len(rep_w) - 1:
@@ -279,7 +287,9 @@ class LossLatentSSLStudentTeacher(LossModuleBase):
                         per_s if per_sample_total is None else per_sample_total + per_s
                     )
                 if has_context:
-                    l_c, _ = _masked_l1_per_sample(s_x, t_x, m_ctx, w_ctx_tok)
+                    l_c, _ = _masked_l1_per_sample(
+                        s_x, t_x, m_ctx, w_ctx_tok, metric=self.jepa_distance
+                    )
                     term = term + ctx_weight * l_c
                     ctx_lvl += a_k * l_c.item()
                     if self.level_weights is not None:
@@ -477,16 +487,20 @@ class LossLatentSSLStudentTeacher(LossModuleBase):
             )
 
 
-def _masked_l1_per_sample(student, teacher, mask, token_weights=None):
+def _masked_l1_per_sample(student, teacher, mask, token_weights=None, metric: str = "l1"):
     """
     L1 on a masked token set: mean over features, (weighted) mean over the selected tokens
     of a sample, mean over the samples with a non-empty selection.
+    metric "mse": squared error instead of the absolute error (same reductions).
 
     token_weights (optional, same shape as mask): per-token weights; the sample mean is then
     sum(w * l) / num_selected (so that the weights scale the loss).
     Returns (loss, per-sample loss (0 for empty samples)).
     """
-    per_token = F.l1_loss(student, teacher, reduction="none").mean(dim=-1)
+    if metric == "mse":
+        per_token = F.mse_loss(student, teacher, reduction="none").mean(dim=-1)
+    else:
+        per_token = F.l1_loss(student, teacher, reduction="none").mean(dim=-1)
     if token_weights is not None:
         per_token = per_token * token_weights.to(per_token.dtype)
     mask_f = mask.to(per_token.dtype)

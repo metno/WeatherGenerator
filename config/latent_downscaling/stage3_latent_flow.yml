@@ -1,0 +1,280 @@
+# (C) Copyright 2025 WeatherGenerator contributors.
+#
+# This software is licensed under the terms of the Apache Licence Version 2.0
+# which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# ---------------------------------------------------------------------------------------
+# Probabilistic latent downscaler, STAGE 3: conditional Flow Matching on the latent residual
+# ---------------------------------------------------------------------------------------
+#   train --base-config <your full base config> \
+#         --config config/latent_downscaling/stage3_latent_flow.yml
+#   -> run id FLOW_RUN
+#
+#   Z     = E_C(Y)                        frozen CARRA2 encoder of AE_RUN (FrozenTeacher)
+#   Z_hat = P(S(X))                       frozen student + predictor of JEPA_RUN
+#   R     = (Z - Z_hat - mu) / s          mu, s per latent channel, from the VALIDATION set
+#   R_t   = (1 - t) eps + t R,  L = || v(R_t, t | Z_hat, H) - (R - eps) ||^2
+#   sampling: Heun t: 0 -> 1, Z^(m) = Z_hat + mu + s R_1^(m), Y^(m) = D_C(Z^(m)) (AE_RUN)
+#
+# Everything of JEPA_RUN is loaded and frozen; only `latent_flow` trains. Model, streams,
+# latent levels, cascade and deep_ssl are those of stage 2 (stage2_jepa_alignment.yml):
+# use the same base config and stream folder.
+#
+# Statistics: estimated on `stats.dataset` (validation by default) before training unless
+# found (stats_file / this run / stats_from_run), stored next to the checkpoints of this
+# run; stage 4 and inference find them there (error if missing, no silent mu=0, s=1).
+# deep_ssl.final_identity must be true here AND in JEPA_RUN (checked at start-up).
+#
+# Validation logs (LossLatentFlow, normalised residual units): FM, crps_flow,
+# crps_gauss_baseline (untrained model: Z_hat + mu + s eps), mae_deterministic (Z_hat + mu),
+# rmse_ens_mean, spread; physical CRPS / ensemble-mean MSE of the decoded members (CARRA2).
+# The flow is useful only if crps_flow < crps_gauss_baseline and < mae_deterministic.
+# ---------------------------------------------------------------------------------------
+
+replace_blocks:
+  - training_config.model_input
+  - training_config.target_input
+  - training_config.losses
+  - validation_config.losses
+
+# ---- same latent set-up as stage 2 ------------------------------------------------------
+latent_levels:
+  - level: 5
+    domain: {type: points, points_file: carra2_scandi_domain.npz, pad_rings: 2}
+  - level: 8
+    domain: {type: points, points_file: carra2_scandi_domain.npz, pad_rings: 1}
+
+latent_cascade:
+  num_cycles: 3
+  num_blocks: 1
+  num_heads: 8
+  down_rings: 1
+  operator: attention
+
+# no forecast cascade in any stage (stage 4 reads exactly the stage-2/3 latent)
+forecast_cascade:
+  num_cycles: 0
+
+fe_num_blocks: 0
+ae_local_num_queries: 1
+num_register_tokens: 4
+num_class_tokens: 0
+ddp_find_unused_parameters: true
+
+# ---- the generative model ---------------------------------------------------------------
+latent_flow:
+  enabled: true
+  level: 8
+  # statistics (mu, s, conditioning statistics, cell mask): estimated before training if
+  # none are found, stored next to this run's checkpoints (latent_flow_stats.npz, with the
+  # AE / JEPA run ids) and found from there by stage 4 and inference.
+  # stats_file: /e/project1/<space>/latent_flow/JEPA_RUN_stats.npz   # optional copy / source
+  stats:
+    estimate: true
+    dataset: validation        # validation (held-out residuals) | training
+    num_samples: 2000          # samples per rank; capped by samples_per_mini_epoch of that
+                               # dataset / world size: raise it for this run
+    min_std: 1.0e-4
+    cell_mask_threshold: 0.5   # cells with CARRA2 data in < 50% of the samples are masked
+    check_provenance: true
+  condition_on_student: true   # conditioning: hl8 JEPA prediction + hl8 student tokens
+  # conditioning Z_hat / H standardised per channel with fixed statistics of the stats pass
+  # (keeps intensity differences between cells); layernorm = per-token normalisation
+  cond_norm: standardize
+  net:
+    dim: 2048                  # width W >= latent size D (2048): full-rank velocity field
+    num_blocks: 3              # ~264M parameters with cross-attention (adaLN ~1/3 of it)
+    num_heads: 16
+    mlp_hidden_factor: 2
+    spatial_adaln: false       # true: adaLN from t + per-cell conditioning
+    cross_attention: true      # residual tokens attend to the conditioning tokens
+    geo_num_freqs: 8
+    geo_max_freq: 256.0
+    dropout_rate: 0.0
+    checkpoint: true
+  # velocity (default) | x: the net predicts the clean residual, v = (R_hat - R_t)/(1 - t)
+  # (consider x with dim < 2048)
+  prediction: velocity
+  x_pred_min_one_minus_t: 0.05
+  time_sampling: {type: logit_normal, mean: 0.0, std: 1.0}   # or {type: uniform}
+  cond_noise_std: 0.0          # > 0 if the monitor shows training residual std < 1
+  sampler:
+    method: heun
+    num_steps: 16
+    num_members: 8             # validation / inference ensemble size
+    member_chunk: 1            # members integrated together (GPU memory; raise if it fits)
+  decode:
+    enabled: true              # decode the members with the decoder of latent_decoder
+    during_training: false
+
+# Freeze everything except the flow head. freeze_match: path = match registered module paths
+# only, on the unwrapped model (also for the eval-mode switch under DDP); 'q_cells' freezes
+# the learnable cell queries. Checked at start-up: only latent_flow.* may be trainable.
+freeze_match: path
+freeze_modules: ['(?!latent_flow).*', 'q_cells']
+trainable_modules: []
+
+# ---- warm start: the whole stage-2 model ---------------------------------------------------
+init_from:
+  - run_id: "JEPA_RUN"
+    mini_epoch: -1
+    include: ['.*']
+
+training_config:
+  training_mode: ["student_teacher"]
+
+  num_mini_epochs: 32
+  learning_rate_scheduling:
+    lr_start: 1.0e-6
+    lr_max: 1.0e-4
+    lr_final_decay: 1.0e-6
+    lr_final: 0.0
+    num_steps_warmup: 1000
+    num_steps_cooldown: 1000
+    policy_warmup: cosine
+    policy_decay: cosine
+    policy_cooldown: linear
+
+  forecast:
+    time_step: 00:00:00
+    num_steps: 0
+    offset: 0
+    policy: null
+
+  losses:
+    # kept for the frozen teacher (Z) and as a monitor of the deterministic error of Z_hat
+    # (context loss = full-field MSE, nothing is hidden); no gradient: all of it is frozen
+    student-teacher:
+      type: LossLatentSSLStudentTeacher
+      weight: 1.0
+      loss_fcts:
+        JEPA:
+          weight: 4.0
+          loss_extra_args: {}
+          head: multilevel_transformer
+          num_blocks: 6
+          num_heads: 8
+          intermediate_dim: 1024
+          dropout_rate: 0.0
+          with_qk_lnorm: true
+          geo_num_freqs: 8
+          geo_max_freq: 256.0
+          residual: true
+          levels:
+            8: {weight: 1.0, out_dim: 2048}
+          target_norm: none
+          distance: mse
+          target_source_correspondence: {0: {0: "subset"}}
+      target_and_aux_calc:
+        FrozenTeacher:
+          teacher_run_id: "AE_RUN"
+          teacher_mini_epoch: -1
+    latent-flow:
+      type: LossLatentFlow
+      weight: 1.0
+      loss_fcts:
+        FM:
+          weight: 1.0
+          # same student/teacher sample pairing as the JEPA term (required)
+          target_source_correspondence: {0: {0: "subset"}}
+
+  model_input:
+    student:
+      masking_strategy: mask_plan
+      num_samples: 1
+      num_steps_input: 1
+  target_input:
+    teacher:
+      masking_strategy: mask_plan
+      num_samples: 1
+
+  # the downscaling task: the student sees every input (cells without data stay hidden)
+  mask_plan:
+    unit_outside: visible
+    strategies:
+      full:
+        prob: 1.0
+        levels: {5: visible, 8: visible}
+
+  context_loss:
+    enabled: true
+    weight: 1.0
+    warmup_steps: 0
+
+  deep_ssl:                        # as in stage 2
+    enabled: true
+    tap_after: ["local2global", "global:0", "global:1"]
+    level_weights: [0.25, 0.25, 0.25, 0.25]
+    fusion_hidden_factor: 2
+    # the final representation is supervised UNPROJECTED: the predictor output itself is
+    # trained against the raw CARRA2 latent (the latent the decoder / adapter / flow use)
+    final_identity: true
+
+validation_config:
+  # EMA validation off in the latent-downscaling stages (validate the trained weights)
+  validate_with_ema:
+    enabled: false
+  losses:
+    student-teacher:
+      type: LossLatentSSLStudentTeacher
+      weight: 1.0
+      loss_fcts:
+        JEPA:
+          weight: 4.0
+          loss_extra_args: {}
+          head: multilevel_transformer
+          num_blocks: 6
+          num_heads: 8
+          intermediate_dim: 1024
+          dropout_rate: 0.0
+          with_qk_lnorm: true
+          geo_num_freqs: 8
+          geo_max_freq: 256.0
+          residual: true
+          levels:
+            8: {weight: 1.0, out_dim: 2048}
+          target_norm: none
+          distance: mse
+          target_source_correspondence: {0: {0: "subset"}}
+      target_and_aux_calc:
+        FrozenTeacher:
+          teacher_run_id: "AE_RUN"
+          teacher_mini_epoch: -1
+    latent-flow:
+      type: LossLatentFlow
+      weight: 1.0
+      loss_fcts:
+        FM:
+          weight: 1.0
+          # same student/teacher sample pairing as the JEPA term (required)
+          target_source_correspondence: {0: {0: "subset"}}
+    # decoded ensemble (M members) vs CARRA2: CRPS and ensemble-mean MSE
+    physical:
+      type: LossPhysical
+      weight: 1.0
+      loss_fcts:
+        kernel_crps:
+          weight: 1.0
+          target_source_correspondence: {0: {0: "subset"}}
+        mse:
+          weight: 1.0
+          target_source_correspondence: {0: {0: "subset"}}
+
+# frozen CARRA2 decoder of AE_RUN: decodes Z_hat and the flow members (validation)
+latent_decoder:
+  enabled: true
+  run_id: "AE_RUN"
+  mini_epoch: -1
+  level: 8
+  streams: [CARRA2]
+  during_training: false
+  backprop: false
+
+# [FLOW-MON] run monitor of the flow (train/flow_monitor.py), next to [JEPA-MON]:
+#   grep FLOW-MON slurm-<jobid>.out             everything
+#   grep 'FLOW-MON\]\[WARN' slurm-<jobid>.out  only what needs a look
+# On by default with a latent_flow block; this block only changes its defaults.
+# train_logging:
+#   flow_monitor:
+#     enabled: true
+#     every: 100          # steps between step reports (default: train_logging.terminal)

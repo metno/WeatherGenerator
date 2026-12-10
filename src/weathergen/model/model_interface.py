@@ -33,7 +33,12 @@ from weathergen.model.latent_adapter import init_from_source as adapter_init_fro
 from weathergen.model.latent_adapter import latent_adapter_enabled
 from weathergen.model.layers import MLP
 from weathergen.model.model import Model, build_model_params
-from weathergen.model.utils import apply_fct_to_blocks, freeze_weights, unfreeze_weights
+from weathergen.model.utils import (
+    apply_fct_to_blocks,
+    freeze_weights,
+    set_to_eval,
+    unfreeze_weights,
+)
 from weathergen.utils.distributed import is_root
 from weathergen.utils.performance import register_nvtx_hooks
 from weathergen.utils.utils import get_dtype
@@ -151,6 +156,11 @@ def init_model_and_shard(
             if isinstance(module, modules_to_shard):
                 fully_shard(module, **fsdp_kwargs)
 
+        # probabilistic latent downscaler: one FSDP unit per velocity-transformer block
+        if getattr(model, "latent_flow", None) is not None:
+            for block in model.latent_flow.net.blocks:
+                fully_shard(block, **fsdp_kwargs)
+
         full_precision_fsdp_kwargs = {
             "mp_policy": (
                 MixedPrecisionPolicy(
@@ -236,6 +246,39 @@ def _as_regex(patterns) -> str:
     return "|".join(f"(?:{p})" for p in patterns) if patterns else ""
 
 
+def freeze_match(cf) -> str:
+    """
+    How freeze_modules / trainable_modules match modules (config `freeze_match`):
+      name (default, legacy): a module's own `name` attribute if it has one, else its path;
+           the eval-mode switch of the frozen modules in Trainer.train() then runs on the
+           (possibly DDP-wrapped) model, as before
+      path: registered module paths only, on the unwrapped model, for freezing AND the
+           eval-mode switch (negative look-aheads such as `(?!latent_flow).*` are safe)
+    """
+    match = str(cf.get("freeze_match", "name")).lower()
+    assert match in ("name", "path"), f"freeze_match {match!r}"
+    return match
+
+
+def set_frozen_eval(model, cf) -> None:
+    """
+    Put the frozen modules in eval mode (dropout off), after model.train().
+    freeze_match "path": registered paths on the UNWRAPPED model (a DDP wrapper prefixes
+    "module.", and a regex like `(?!latent_flow).*` would otherwise match the whole inner
+    model), trainable_modules back in train mode; "name" (default): legacy behaviour, on
+    the model as given.
+    """
+    freeze = _as_regex(cf.get("freeze_modules", ""))
+    if freeze_match(cf) == "path":
+        base = getattr(model, "module", model)
+        apply_fct_to_blocks(base, freeze, set_to_eval, "path")
+        trainable = _as_regex(cf.get("trainable_modules", ""))
+        if trainable:
+            apply_fct_to_blocks(base, trainable, lambda m: m.train(), "path")
+    else:
+        apply_fct_to_blocks(model, freeze, set_to_eval)
+
+
 def apply_freezing(cf, model, log: bool = True) -> None:
     """
     Freeze the modules whose name fully matches `freeze_modules` (a regex or a list of
@@ -246,15 +289,16 @@ def apply_freezing(cf, model, log: bool = True) -> None:
     base = getattr(model, "module", model)
     freeze = _as_regex(cf.get("freeze_modules", ""))
     trainable = _as_regex(cf.get("trainable_modules", ""))
+    match = freeze_match(cf)
     if freeze:
-        apply_fct_to_blocks(base, freeze, freeze_weights if log else _freeze_quiet)
+        apply_fct_to_blocks(base, freeze, freeze_weights if log else _freeze_quiet, match)
         # TODO: this should be handled in the encoder to be close where q_cells is defined
         if "q_cells" in freeze:
             # all latent levels (only model.encoder.q_cells for a single latent level)
             for q_cells in base.encoder.q_cells_all_levels():
                 q_cells.requires_grad = False
     if trainable:
-        apply_fct_to_blocks(base, trainable, unfreeze_weights if log else _unfreeze_quiet)
+        apply_fct_to_blocks(base, trainable, unfreeze_weights if log else _unfreeze_quiet, match)
         if "q_cells" in trainable:
             for q_cells in base.encoder.q_cells_all_levels():
                 q_cells.requires_grad = True

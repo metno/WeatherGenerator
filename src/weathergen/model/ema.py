@@ -44,7 +44,7 @@ class EMAModel:
         It operates via the state_dict to be able to deal with sharded tensors in case
         FSDP2 is used.
         """
-        self.ema_model.to_empty(device="cuda")
+        self.ema_model.to_empty(device="cuda" if torch.cuda.is_available() else "cpu")
         for p in self.ema_model.parameters():
             p.requires_grad = False
         maybe_sharded_sd = self.original_model.state_dict()
@@ -59,12 +59,24 @@ class EMAModel:
         # non-persistent buffers (the latent cascades' parent/child index maps of a
         # multi-resolution latent) are not in the state dict and to_empty() left them
         # uninitialised: rebuild them on the model's device
-        cascades = getattr(self.ema_model, "latent_cascades", lambda: [])()
-        if cascades:
-            p = next(self.ema_model.parameters())
-            device = p.to_local().device if hasattr(p, "to_local") else p.device
-            for cascade in cascades:
-                cascade.rebuild_index_buffers(device)
+        # (unwrapped: the EMA model may be DDP-wrapped)
+        base = getattr(self.ema_model, "module", self.ema_model)
+        cascades = getattr(base, "latent_cascades", lambda: [])()
+        p = next(base.parameters())
+        device = p.to_local().device if hasattr(p, "to_local") else p.device
+        for cascade in cascades:
+            cascade.rebuild_index_buffers(device)
+        # same for the other non-persistent buffers: cell centres / Fourier frequencies of
+        # the multi-level JEPA predictor (and latent adapter), latent flow buffers
+        if hasattr(base, "rebuild_ssl_buffers"):
+            base.rebuild_ssl_buffers(device)
+        # latent flow statistics (non-persistent): those of the trained model
+        flow = getattr(base, "latent_flow", None)
+        src = getattr(
+            getattr(self.original_model, "module", self.original_model), "latent_flow", None
+        )
+        if flow is not None and src is not None and src.stats_ready:
+            flow.copy_stats_from(src)
         self.ema_model.eval()
 
     def requires_grad_(self, flag: bool):

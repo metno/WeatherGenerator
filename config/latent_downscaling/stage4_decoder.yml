@@ -1,0 +1,198 @@
+# (C) Copyright 2025 WeatherGenerator contributors.
+#
+# This software is licensed under the terms of the Apache Licence Version 2.0
+# which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# ---------------------------------------------------------------------------------------
+# Probabilistic latent downscaler, STAGE 4: decoder on generated latents (frozen or
+# fine-tuned), supervised ERA5 + SEVIRI + AVHRR -> CARRA2 ensemble
+# ---------------------------------------------------------------------------------------
+#   train --base-config <your full base config> \
+#         --config config/latent_downscaling/stage4_decoder.yml
+#   -> run id DEC_RUN
+#
+# Per sample: student + kept predictor (latent_adapter, JEPA_RUN) -> Z_hat; frozen flow
+# (FLOW_RUN) -> M members Z^(m) = Z_hat + mu + s R^(m); the model's OWN CARRA2 decoder
+# (initialised from AE_RUN) decodes every member -> (M, points, channels). The loss is the
+# fair CRPS of the decoded ensemble (proper score: no incentive to smooth, unlike an MSE
+# per member), so the decoder learns to decode generated, not only true, latents and its
+# spread is calibrated together with the flow's.
+#
+# Variants (`freeze_modules` / `trainable_modules` below):
+#   A) frozen decoder (no fine-tuning): num_mini_epochs: 0, decode.during_training: false,
+#      freeze_modules: ['.*', 'q_cells']: assembles DEC_RUN (encoder + adapter + flow + the
+#      AE decoder) without training, for inference_ensemble.yml
+#   B) fine-tune the decoder's last mapping (pred_heads)            <- default below
+#   C) fine-tune the whole CARRA2 decoder (+ token engine, coordinate embedding)
+#
+# Streams: as stage 3, except CARRA2 is a TARGET only here:
+#   CARRA2: {..., latent_level: 8, diagnostic: true, decode_levels: [8]}
+#   (ERA5 / SEVIRI / AVHRR: `forcing: true`; no ssl_view needed)
+# ---------------------------------------------------------------------------------------
+
+replace_blocks:
+  - training_config.model_input
+  - training_config.target_input
+  - training_config.losses
+  - validation_config.losses
+
+# ---- same latent set-up as stages 2 and 3 (H, the flow's conditioning, depends on it) ---
+latent_levels:
+  - level: 5
+    domain: {type: points, points_file: carra2_scandi_domain.npz, pad_rings: 2}
+  - level: 8
+    domain: {type: points, points_file: carra2_scandi_domain.npz, pad_rings: 1}
+
+latent_cascade:
+  num_cycles: 3
+  num_blocks: 1
+  num_heads: 8
+  down_rings: 1
+  operator: attention
+
+# no extra processing between encoder and adapter: the flow was trained on exactly this
+forecast_cascade:
+  num_cycles: 0
+fe_num_blocks: 0
+ae_local_num_queries: 1
+num_register_tokens: 4
+num_class_tokens: 0
+ddp_find_unused_parameters: true
+
+# the stage-2 predictor kept as the map into the CARRA2 latent (Z_hat)
+latent_adapter:
+  enabled: true
+  run_id: "JEPA_RUN"
+  mini_epoch: -1
+  levels: [8]
+  load: true
+  allow_ema_teacher: false
+
+# ---- the generative model (weights from FLOW_RUN, frozen) -------------------------------
+# Architecture = FLOW_RUN's (checked at start-up). Statistics: from FLOW_RUN's model
+# directory (found through the init_from source of latent_flow.*), never re-estimated here.
+latent_flow:
+  enabled: true
+  level: 8
+  stats: {estimate: false}
+  condition_on_student: true
+  cond_norm: standardize
+  net:
+    dim: 2048
+    num_blocks: 3
+    num_heads: 16
+    mlp_hidden_factor: 2
+    spatial_adaln: false
+    cross_attention: true
+    geo_num_freqs: 8
+    geo_max_freq: 256.0
+    dropout_rate: 0.0
+    checkpoint: true
+  prediction: velocity
+  sampler:
+    method: heun
+    num_steps: 16
+    num_members: 8             # validation / inference
+    member_chunk: 1            # members integrated together (GPU memory)
+  decode:
+    enabled: true
+    during_training: true      # decode generated members in the training steps
+    num_members_train: 4       # >= 2 (fair CRPS); memory grows with it (decoder graph)
+
+# ---- warm start ------------------------------------------------------------------------
+init_from:
+  - run_id: "JEPA_RUN"                # student encoders + cascade (adapter: latent_adapter)
+    mini_epoch: -1
+    include: ['encoder\..*']
+    exclude: ['encoder\.embed_engine\.embeds\.CARRA2\..*']
+  - run_id: "AE_RUN"                  # CARRA2 decoder
+    mini_epoch: -1
+    include:
+      - 'embed_target_coords\.CARRA2\..*'
+      - 'target_token_engines\.CARRA2\..*'
+      - 'pred_heads\.CARRA2\..*'
+  - run_id: "FLOW_RUN"                # flow head
+    mini_epoch: -1
+    include: ['latent_flow\..*']
+
+# freeze_match: path = registered module paths only (a head's own name such as
+# "EnsPredictionHead_CARRA2" cannot match). Checked at start-up: the flow is frozen and
+# something trains. The CARRA2 pred_head must have ens_size: 1 (one field per member).
+freeze_match: path
+# B) only the decoder's last mapping trains
+freeze_modules: ['(?!pred_heads).*', 'q_cells']
+trainable_modules: []
+# C) the whole CARRA2 decoder trains
+# freeze_modules: ['(?!(pred_heads|target_token_engines|embed_target_coords)).*', 'q_cells']
+# trainable_modules: []
+
+training_config:
+  training_mode: ["masking"]
+
+  num_mini_epochs: 16
+  learning_rate_scheduling:
+    lr_start: 1.0e-6
+    lr_max: 2.0e-5
+    lr_final_decay: 1.0e-6
+    lr_final: 0.0
+    num_steps_warmup: 500
+    num_steps_cooldown: 500
+    policy_warmup: cosine
+    policy_decay: cosine
+    policy_cooldown: linear
+
+  forecast:
+    time_step: 00:00:00
+    num_steps: 0
+    offset: 0
+    policy: null
+
+  model_input:
+    forecasting:
+      masking_strategy: forecast
+      num_samples: 1
+      num_steps_input: 1
+  target_input: {}
+
+  losses:
+    physical:
+      type: LossPhysical
+      weight: 1.0
+      loss_fcts:
+        kernel_crps: {weight: 1.0}       # fair CRPS over the decoded members
+        # multi-scale structure of the ensemble MEAN (the Haar loss averages the members)
+        global_haar_wavelet_reshape_varweighted:
+          weight: 0.25
+          template_path: carra2_scandi_template.npz
+          detail_weight: 2.0
+          num_levels: 4
+
+  deep_ssl:                        # as in stage 2 (the adapter reads the fused taps)
+    enabled: true
+    tap_after: ["local2global", "global:0", "global:1"]
+    level_weights: [0.25, 0.25, 0.25, 0.25]
+    fusion_hidden_factor: 2
+    # the final representation is supervised UNPROJECTED: the predictor output itself is
+    # trained against the raw CARRA2 latent (the latent the decoder / adapter / flow use)
+    final_identity: true
+
+validation_config:
+  # EMA validation off in the latent-downscaling stages (validate the trained weights)
+  validate_with_ema:
+    enabled: false
+  losses:
+    physical:
+      type: LossPhysical
+      weight: 1.0
+      loss_fcts:
+        kernel_crps: {weight: 1.0}
+        mse: {weight: 1.0}               # MSE of the ensemble mean
+
+# [FLOW-MON] run monitor of the flow (train/flow_monitor.py), next to [JEPA-MON]:
+#   grep FLOW-MON slurm-<jobid>.out             everything
+#   grep 'FLOW-MON\]\[WARN' slurm-<jobid>.out  only what needs a look
+# On by default with a latent_flow block; this block only changes its defaults.
+# train_logging:
+#   flow_monitor:
+#     enabled: true
+#     every: 100          # steps between step reports (default: train_logging.terminal)

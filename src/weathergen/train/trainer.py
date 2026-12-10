@@ -26,12 +26,22 @@ import weathergen.common.config as config
 from weathergen.common.config import Config
 from weathergen.datasets.multi_stream_data_sampler import MultiStreamDataSampler
 from weathergen.model.ema import EMAModel
+from weathergen.model.latent_flow import (
+    STATS_FILENAME,
+    check_consistency,
+    check_loaded,
+    check_trainable,
+    flow_provenance,
+    latent_flow_target,
+    stats_candidates,
+)
 from weathergen.model.model_interface import (
     init_model_and_shard,
+    set_frozen_eval,
 )
 from weathergen.model.param_summary import log_parameter_summary
-from weathergen.model.utils import apply_fct_to_blocks, set_to_eval
 from weathergen.train.collapse_monitor import CollapseMonitor
+from weathergen.train.flow_monitor import FlowMonitor
 from weathergen.train.jepa_monitor import JepaMonitor
 from weathergen.train.latent_decoder import attach_latent_decoder
 from weathergen.train.loss_calculator import LossCalculator
@@ -169,6 +179,9 @@ class Trainer(TrainerBase):
         self.collapse_monitor = CollapseMonitor(collapse_config, None)  # device set later in run()
         # [JEPA-MON] lines in the terminal / slurm log (train/jepa_monitor.py)
         self.jepa_monitor = JepaMonitor(cf)
+        # [FLOW-MON] lines of the probabilistic latent downscaler (train/flow_monitor.py);
+        # inactive without a `latent_flow` block
+        self.flow_monitor = FlowMonitor(cf)
 
         if cf.train_logging.get("track_performance_metrics"):
             self.perf_tracker = ThroughputTracker(
@@ -243,6 +256,14 @@ class Trainer(TrainerBase):
 
         # get target_aux calculators for different loss terms
         self.target_and_aux_calculators_val = self.get_target_aux_calculators(self.test_cfg)
+        # a trained flow samples with the statistics of its training run (error if missing),
+        # in a pipeline consistent with its source runs
+        if self.latent_flow_module() is not None:
+            for n in check_consistency(
+                cf, lambda rid: config.load_run_config(rid, -1, model_path=None)
+            ):
+                logger.info(f"latent_flow: {n}")
+            self.prepare_latent_flow_stats(allow_estimate=False, flow_source=str(run_id_contd))
         if is_root():
             log_parameter_summary(self.model, cf, self.target_and_aux_calculators_val)
 
@@ -405,6 +426,14 @@ class Trainer(TrainerBase):
             self.model, self.optimizer, self.target_and_aux_calculators, self.training_cfg
         )
 
+        # probabilistic latent downscaler: checks, set-up report and statistics
+        self.check_latent_flow_run(
+            from_checkpoint=run_id_contd is not None
+            or bool((cf.get("load_chkpt", None) or {}).get("run_id", None))
+        )
+        self.flow_monitor.log_setup(self.model, self.training_cfg)
+        self.prepare_latent_flow_stats(flow_source=self.latent_flow_source(run_id_contd))
+
         # run validation before training if requested
         self.validate_before_training()
 
@@ -438,6 +467,187 @@ class Trainer(TrainerBase):
         if torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()
 
+    def latent_flow_module(self):
+        """The latent flow head (model/latent_flow.py) of the model, or None."""
+        base = getattr(self.model, "module", self.model)
+        return getattr(base, "latent_flow", None)
+
+    def compute_targets(self, calculators, mode_cfg, batch) -> dict:
+        """Targets / aux outputs of every loss term (target-aux calculators)."""
+        targets_and_auxs = {}
+        for loss_name, target_aux in calculators.items():
+            target_idxs = get_target_idxs_from_cfg(mode_cfg, loss_name)
+            targets_and_auxs[loss_name] = target_aux.compute(
+                self.cf.general.istep,
+                batch.get_target_samples(target_idxs),
+                self.model_params,
+                self.model,
+            )
+        return targets_and_auxs
+
+    def latent_flow_source(self, run_id_contd=None) -> str | None:
+        """
+        Run a TRAINED flow comes from (its statistics are required, never re-estimated):
+        the continued run, load_chkpt, the inference run (from_run_id) or the init_from
+        source that actually provided latent_flow.* weights. None: a new flow.
+        """
+        cf = self.cf
+        if run_id_contd is not None:
+            return str(run_id_contd)
+        lc = (cf.get("load_chkpt", None) or {}).get("run_id", None)
+        if lc:
+            return str(lc)
+        from weathergen.model import model_interface
+
+        report = model_interface.INIT_FROM_REPORT or {}
+        runs = {
+            r for k, r in (report.get("loaded", {}) or {}).items() if k.startswith("latent_flow.")
+        }
+        if runs:
+            assert len(runs) == 1, f"latent_flow: flow weights from several runs {sorted(runs)}"
+            return runs.pop()
+        return None
+
+    def _ckpt_fingerprint(self, run_id, mini_epoch) -> str | None:
+        from weathergen.model.model_interface import _checkpoint_file
+
+        try:
+            f = _checkpoint_file(self.cf, str(run_id), -1 if mini_epoch is None else mini_epoch)
+            st = f.stat()
+            return f"{f.name}:{st.st_size}:{int(st.st_mtime)}"
+        except Exception:  # noqa: BLE001  (no file: run not available here)
+            return None
+
+    def prepare_latent_flow_stats(
+        self, allow_estimate: bool = True, flow_source: str | None = None
+    ) -> None:
+        """
+        Statistics of the latent flow (mu, s, conditioning statistics, cell mask):
+        loaded from the first statistics file found (latent_flow.stats_file, this run, the
+        continued / inference / load_chkpt run, stats_from_run, the init_from source of
+        latent_flow.*), checked against this pipeline (geometry, AE / JEPA checkpoints,
+        lineage of a trained flow). Estimated (stats.dataset) only for a NEW flow; a trained
+        flow (flow_source) without its statistics is an error. Always stored next to this
+        run's checkpoints.
+        """
+        flow = self.latent_flow_module()
+        if flow is None:
+            return
+        cf = self.cf
+        scfg = flow.cfg["stats"]
+        prov = flow_provenance(cf, self._ckpt_fingerprint)
+        expect = dict(prov)
+        if flow_source:
+            expect["flow_source"] = flow_source
+        candidates = stats_candidates(cf, lambda rid: config.get_path_model(cf, run_id=rid))
+        found = next(((p, why) for p, why in candidates if p.exists()), None)
+        if found is not None:
+            flow.load_stats(found[0], expect=expect)
+            if is_root():
+                logger.info(f"latent_flow: statistics from {found[1]}: {found[0]}")
+            num_samples = None
+        else:
+            searched = ", ".join(str(p) for p, _ in candidates) or "-"
+            if flow_source is not None:
+                raise RuntimeError(
+                    f"latent_flow: the flow of run {flow_source} needs the statistics it was "
+                    f"trained with; none found (searched: {searched}). Re-estimating would "
+                    "change its coordinate system."
+                )
+            if not (allow_estimate and scfg.get("estimate", True)):
+                raise RuntimeError(
+                    f"latent_flow: no statistics found (searched: {searched}) and no estimate "
+                    "allowed here (inference / stats.estimate: false)"
+                )
+            num_samples = self.estimate_latent_flow_stats(flow, scfg, prov)
+        # the run is self-contained: its statistics next to its checkpoints
+        run_id = cf.general.run_id
+        flow.save_stats(config.get_path_model(cf) / STATS_FILENAME, run_id=run_id)
+        explicit = flow.cfg.get("stats_file", None)
+        if explicit and found is None:
+            flow.save_stats(explicit, run_id=run_id)
+        if getattr(self, "ema_model", None) is not None:
+            ema = self.ema_model.ema_model
+            ema_flow = getattr(getattr(ema, "module", ema), "latent_flow", None)
+            if ema_flow is not None:
+                ema_flow.copy_stats_from(flow)
+        self.flow_monitor.log_stats(flow, num_samples)
+
+    def estimate_latent_flow_stats(self, flow, scfg, prov) -> int:
+        """Statistics pass over `stats.dataset`; returns the number of samples (all ranks)."""
+        cf = self.cf
+        if scfg["dataset"] == "training":
+            loader, calcs, mode_cfg = (
+                self.data_loader,
+                self.target_and_aux_calculators,
+                self.training_cfg,
+            )
+            batch_size = self.batch_size_per_gpu
+        else:
+            loader, calcs, mode_cfg = (
+                self.data_loader_validation,
+                self.target_and_aux_calculators_val,
+                self.validation_cfg,
+            )
+            batch_size = self.batch_size_validation_per_gpu
+        if calcs is None or not any("Teacher" in type(c).__name__ for c in calcs.values()):
+            raise RuntimeError(
+                f"latent_flow: no frozen teacher in the {scfg['dataset']} config: the "
+                "statistics cannot be estimated"
+            )
+        if is_root():
+            logger.info(f"latent_flow: estimating the statistics on the {scfg['dataset']} set")
+        self.model.eval()
+        flow.collecting_stats = True
+        seen = 0
+        try:
+            with torch.no_grad():
+                for batch in iter(loader):
+                    batch.to_device(self.device)
+                    with torch.autocast(
+                        device_type=f"cuda:{cf.local_rank}",
+                        dtype=self.mixed_precision_dtype,
+                        enabled=cf.with_mixed_precision,
+                    ):
+                        targets_and_auxs = self.compute_targets(calcs, mode_cfg, batch)
+                        ft = latent_flow_target(
+                            targets_and_auxs, extract_batch_metadata(batch), flow.level
+                        )
+                        if ft is None:
+                            raise RuntimeError("latent_flow: no teacher latent for statistics")
+                        self.model(self.model_params, batch.get_source_samples(), flow_target=ft)
+                    seen += batch_size
+                    if seen >= scfg["num_samples"]:
+                        break
+        finally:
+            flow.collecting_stats = False
+        total = seen * int(cf.world_size or 1)
+        info = {k: v for k, v in prov.items() if v is not None}
+        info.update({"dataset": scfg["dataset"], "flow_run": cf.general.run_id})
+        summary = flow.finalize_stats(info)
+        if is_root():
+            logger.info(
+                f"latent_flow: statistics from {seen} {scfg['dataset']} samples per rank x "
+                f"{cf.world_size} ranks: {summary}"
+            )
+        self.model.train()
+        return total
+
+    def check_latent_flow_run(self, from_checkpoint: bool) -> None:
+        """Trainable / loaded parameters and consistency with the source runs."""
+        if self.latent_flow_module() is None:
+            return
+        cf = self.cf
+        check_trainable(self.model, cf)
+        if not from_checkpoint:
+            from weathergen.model import model_interface
+
+            check_loaded(self.model, cf, model_interface.INIT_FROM_REPORT)
+        notes = check_consistency(cf, lambda rid: config.load_run_config(rid, -1, model_path=None))
+        if is_root():
+            for n in notes:
+                logger.info(f"latent_flow: {n}")
+
     def validate_before_training(self):
         """
         Perform validation before training (eg. to check validation pipeline or data normalization)
@@ -467,7 +677,8 @@ class Trainer(TrainerBase):
         cf = self.cf
         self.model.train()
 
-        apply_fct_to_blocks(self.model, cf.freeze_modules, set_to_eval)
+        # frozen modules in eval mode (dropout off), see model_interface.set_frozen_eval
+        set_frozen_eval(self.model, cf)
 
         dataset_iter = iter(self.data_loader)
 
@@ -488,21 +699,36 @@ class Trainer(TrainerBase):
                     dtype=self.mixed_precision_dtype,
                     enabled=cf.with_mixed_precision,
                 ):
-                    preds = self.model(
-                        model_params=self.model_params,
-                        batch=batch.get_source_samples(),
-                    )
+                    flow = self.latent_flow_module()
+                    if flow is None:
+                        preds = self.model(
+                            model_params=self.model_params,
+                            batch=batch.get_source_samples(),
+                        )
 
-                    targets_and_auxs = {}
-                    for loss_name, target_aux in self.target_and_aux_calculators.items():
-                        # find targets for this target-aux calculator
-                        target_idxs = get_target_idxs_from_cfg(self.training_cfg, loss_name)
-                        # apply target-aux calculator
-                        targets_and_auxs[loss_name] = target_aux.compute(
-                            self.cf.general.istep,
-                            batch.get_target_samples(target_idxs),
-                            self.model_params,
-                            self.model,
+                        targets_and_auxs = {}
+                        for loss_name, target_aux in self.target_and_aux_calculators.items():
+                            # find targets for this target-aux calculator
+                            target_idxs = get_target_idxs_from_cfg(self.training_cfg, loss_name)
+                            # apply target-aux calculator
+                            targets_and_auxs[loss_name] = target_aux.compute(
+                                self.cf.general.istep,
+                                batch.get_target_samples(target_idxs),
+                                self.model_params,
+                                self.model,
+                            )
+                    else:
+                        # latent flow: the frozen teacher's latent Z is an input of the
+                        # forward pass (residual Z - Z_hat), so the targets come first
+                        targets_and_auxs = self.compute_targets(
+                            self.target_and_aux_calculators, self.training_cfg, batch
+                        )
+                        preds = self.model(
+                            model_params=self.model_params,
+                            batch=batch.get_source_samples(),
+                            flow_target=latent_flow_target(
+                                targets_and_auxs, extract_batch_metadata(batch), flow.level
+                            ),
                         )
 
                 metadata = extract_batch_metadata(batch)
@@ -551,6 +777,8 @@ class Trainer(TrainerBase):
                     ema_step=self.get_batch_size_total(self.batch_size_per_gpu)
                     * self.cf.general.istep,
                 )
+                # [FLOW-MON]: Flow Matching skill, residuals, flow weights / gradients
+                self.flow_monitor.on_train_step(self.cf.general.istep, preds, self.model, loss)
 
                 # log gradient norms
                 if self.log_grad_norms:
@@ -640,7 +868,26 @@ class Trainer(TrainerBase):
                         dtype=self.mixed_precision_dtype,
                         enabled=cf.with_mixed_precision,
                     ):
-                        if self.ema_model is None:
+                        flow = self.latent_flow_module()
+                        if flow is not None:
+                            # latent flow: teacher latent first (input of the forward pass)
+                            targets_and_auxs = self.compute_targets(
+                                self.target_and_aux_calculators_val, mode_cfg, batch
+                            )
+                            flow_target = latent_flow_target(
+                                targets_and_auxs, extract_batch_metadata(batch), flow.level
+                            )
+                            fwd = (
+                                self.model
+                                if self.ema_model is None
+                                else self.ema_model.forward_eval
+                            )
+                            preds = fwd(
+                                self.model_params,
+                                batch.get_source_samples(),
+                                flow_target=flow_target,
+                            )
+                        elif self.ema_model is None:
                             preds = self.model(
                                 self.model_params,
                                 batch.get_source_samples(),
@@ -651,15 +898,21 @@ class Trainer(TrainerBase):
                                 batch.get_source_samples(),
                             )
 
-                        targets_and_auxs = {}
-                        for loss_name, target_aux in self.target_and_aux_calculators_val.items():
-                            target_idxs = get_target_idxs_from_cfg(mode_cfg, loss_name)
-                            targets_and_auxs[loss_name] = target_aux.compute(
-                                self.cf.general.istep,
-                                batch.get_target_samples(target_idxs),
-                                self.model_params,
-                                self.model,
-                            )
+                        if flow is None:
+                            targets_and_auxs = {}
+                            for (
+                                loss_name,
+                                target_aux,
+                            ) in self.target_and_aux_calculators_val.items():
+                                target_idxs = get_target_idxs_from_cfg(mode_cfg, loss_name)
+                                targets_and_auxs[loss_name] = target_aux.compute(
+                                    self.cf.general.istep,
+                                    batch.get_target_samples(target_idxs),
+                                    self.model_params,
+                                    self.model,
+                                )
+
+                    self.flow_monitor.on_val_batch(bidx, preds)
 
                     _ = self.loss_calculator_val.compute_loss(
                         preds=preds,
@@ -850,6 +1103,9 @@ class Trainer(TrainerBase):
             )
 
             self.jepa_monitor.log_loss_breakdown(
+                "val" if stage == VAL else "train", self.cf.general.istep, losses_all
+            )
+            self.flow_monitor.log_losses(
                 "val" if stage == VAL else "train", self.cf.general.istep, losses_all
             )
 

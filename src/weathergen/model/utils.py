@@ -42,17 +42,22 @@ def set_to_eval(block):
     block.eval()
 
 
-def apply_fct_to_blocks(model, blocks, fct):
+def apply_fct_to_blocks(model, blocks, fct, match: str = "name"):
     """
     Apply a function to specific blocks of a model.
     Args:
         model : model instance with attribute named_modules
         blocks : regex pattern to match block names
         fct : function to apply to matching blocks
+        match : "name" (default, legacy): a module's own `name` attribute if it has one,
+            else its registered path; "path": the registered path only (model.named_modules()),
+            so that e.g. `(?!pred_heads).*` cannot match a head whose own name is
+            "EnsPredictionHead_CARRA2"
     """
 
     for name, module in model.named_modules():
-        name = module.name if hasattr(module, "name") else name
+        if match != "path":
+            name = module.name if hasattr(module, "name") else name
         # avoid the whole model element which has name ''
         if (re.fullmatch(blocks, name) is not None) and (name != ""):
             fct(module)

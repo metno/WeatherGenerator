@@ -91,6 +91,7 @@ class MultiLevelLatentPredictor(nn.Module):
         cells_xyz: dict[int, NDArray],
         num_aux_tokens: int,
         num_deep_targets: int = 0,
+        deep_final_identity: bool = False,
     ):
         """
         dims_in    : latent size per latent level (all levels are predictor input)
@@ -99,6 +100,10 @@ class MultiLevelLatentPredictor(nn.Module):
         num_deep_targets : deep SSL: number of representations per level (taps + final);
             0 = no deep SSL. Each predicted level then gets one Linear(out, out) projection
             per representation (as DeepSSL in ecmwf develop-ssl-diffusion-v2).
+        deep_final_identity : deep SSL: the projection of the FINAL representation is the
+            identity, so the deep-SSL loss supervises the predictor output itself (the latent
+            the frozen decoder / latent adapter / latent flow consume). Default False
+            (a Linear, as before).
         """
         super().__init__()
         self.name = name
@@ -188,8 +193,10 @@ class MultiLevelLatentPredictor(nn.Module):
             self.deep_proj = nn.ModuleDict(
                 {
                     str(lvl): nn.ModuleList(
-                        nn.Linear(out_dims[lvl], out_dims[lvl], bias=False)
-                        for _ in range(num_deep_targets)
+                        nn.Identity()
+                        if deep_final_identity and k == num_deep_targets - 1
+                        else nn.Linear(out_dims[lvl], out_dims[lvl], bias=False)
+                        for k in range(num_deep_targets)
                     )
                     for lvl in self.out_levels
                 }

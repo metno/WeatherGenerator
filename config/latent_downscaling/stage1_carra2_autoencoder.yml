@@ -1,0 +1,81 @@
+# (C) Copyright 2025 WeatherGenerator contributors.
+#
+# This software is licensed under the terms of the Apache Licence Version 2.0
+# which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# ---------------------------------------------------------------------------------------
+# Probabilistic latent downscaler, STAGE 1: CARRA2 autoencoder (one latent level, hl8)
+# ---------------------------------------------------------------------------------------
+#   train --base-config <your full base config> \
+#         --config config/latent_downscaling/stage1_carra2_autoencoder.yml
+#   -> run id AE_RUN (used by stages 2-4)
+#
+# Z = E_C(Y) of this run is the latent that every later stage works in: the latent level,
+# domain, latent size, num_register_tokens and the CARRA2 stream (name, channels,
+# normalisation) must stay the same in all stages.
+#
+# Streams (stream yml folder of this run): only CARRA2, as source AND target:
+#   CARRA2: {type: anemoi, filenames: [carra2-nordic-2016-2025-6h-v1.zarr], latent_level: 8,
+#            train_source_channels / train_target_channels: [2t, 2d, 10u, 10v, msl, tp, tcc]
+#            (same lists for val_*), geoinfo_channels: [z, lsm], ...}
+#   (no `forcing`, no `diagnostic`: it is encoded and decoded)
+# ---------------------------------------------------------------------------------------
+
+replace_blocks:
+  - training_config.model_input
+  - training_config.target_input
+  - training_config.losses
+  - validation_config.losses
+
+# ---- latent: hl8 only, on the CARRA2 Scandinavian domain -------------------------------
+latent_levels:
+  - level: 8
+    domain: {type: points, points_file: carra2_scandi_domain.npz, pad_rings: 1}
+    # dim_embed: 2048        # latent size D (default ae_global_dim_embed)
+
+ae_local_num_queries: 1      # one latent token per cell (needed by the JEPA predictor)
+num_register_tokens: 4
+num_class_tokens: 0
+fe_num_blocks: 0             # the decoder reads the encoder latent Z itself
+
+training_config:
+  training_mode: ["masking"]
+
+  # same time step, no forecast
+  forecast:
+    time_step: 00:00:00
+    num_steps: 0
+    offset: 0
+    policy: null
+
+  model_input:
+    forecasting:
+      masking_strategy: forecast     # full CARRA2 field in, full field out
+      num_samples: 1
+      num_steps_input: 1
+  target_input: {}
+
+  losses:
+    physical:
+      type: LossPhysical
+      weight: 1.0
+      loss_fcts:
+        mse: {weight: 1.0}
+        global_haar_wavelet_reshape_varweighted:
+          weight: 1.0
+          template_path: carra2_scandi_template.npz
+          detail_weight: 2.0
+          num_levels: 4              # template pixels = CARRA2 points: 4 levels ~ 38 km
+
+validation_config:
+  losses:
+    physical:
+      type: LossPhysical
+      weight: 1.0
+      loss_fcts:
+        mse: {weight: 1.0}
+
+# Train to convergence: the reconstruction error of this autoencoder is a floor for every
+# later stage (stage 3 cannot be better than D_C(E_C(Y))). Check before moving on: power
+# spectra of the reconstruction vs CARRA2 below ~25 km (one hl8 cell): what the
+# autoencoder loses there, the latent flow cannot bring back with a frozen decoder.
