@@ -273,8 +273,13 @@ def test_predictor_and_multilevel_loss(pyramid, deep):
         assert "JEPA_hl8_L2" in la
 
 
-def test_loss_skips_level_without_target(pyramid):
+@pytest.mark.parametrize("optional", [False, True])
+def test_loss_level_without_target(pyramid, optional):
+    """A positively weighted level missing on one side is an error unless it is declared
+    optional (then it is skipped)."""
     conf = dict(JEPA_CONF)
+    if optional:
+        conf["optional_levels"] = [5]
     cf = model_cfg(
         losses={"st": {"type": "LossLatentSSLStudentTeacher", "loss_fcts": {"JEPA": conf}}}
     )
@@ -289,9 +294,12 @@ def test_loss_skips_level_without_target(pyramid):
     loss_mod = LossLatentSSLStudentTeacher(
         cf, cf.training_config, "train", "cpu", **cf.training_config.losses["st"].loss_fcts
     )
-    lv = loss_mod.compute_loss(
-        _Out(s_latent), _Tgt(t_latent), (np.zeros(1, dtype=np.int32), [_Info(None)], [[0]], None)
-    )
+    meta = (np.zeros(1, dtype=np.int32), [_Info(None)], [[0]], None)
+    if not optional:
+        with pytest.raises(ValueError, match="missing"):
+            loss_mod.compute_loss(_Out(s_latent), _Tgt(t_latent), meta)
+        return
+    lv = loss_mod.compute_loss(_Out(s_latent), _Tgt(t_latent), meta)
     assert lv.losses_all["JEPA_hl5"] == 0.0 and lv.losses_all["JEPA_hl8"] > 0
 
 

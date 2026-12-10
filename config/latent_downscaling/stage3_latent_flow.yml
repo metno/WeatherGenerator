@@ -20,7 +20,7 @@
 # latent levels, cascade and deep_ssl are those of stage 2 (stage2_jepa_alignment.yml):
 # use the same base config and stream folder.
 #
-# Statistics: estimated on `stats.dataset` (validation by default) before training unless
+# Statistics: estimated on `stats.dataset` (calibration period) before training unless
 # found (stats_file / this run / stats_from_run), stored next to the checkpoints of this
 # run; stage 4 and inference find them there (error if missing, no silent mu=0, s=1).
 # deep_ssl.final_identity must be true here AND in JEPA_RUN (checked at start-up).
@@ -71,9 +71,16 @@ latent_flow:
   # stats_file: /e/project1/<space>/latent_flow/JEPA_RUN_stats.npz   # optional copy / source
   stats:
     estimate: true
-    dataset: validation        # validation (held-out residuals) | training
+    # calibration: independent period, never the validation / test dates (error on overlap;
+    # overlap with training only warns: residuals of the fitted predictor are smaller there)
+    # | training (training-set residuals, under-dispersive). `validation` is rejected.
+    dataset: calibration
+    calibration:
+      start_date: 2023-01-01T00:00   # SET to held-out dates outside training / validation / test
+      end_date: 2023-06-30T18:00
+      samples_per_mini_epoch: 2000
     num_samples: 2000          # samples per rank; capped by samples_per_mini_epoch of that
-                               # dataset / world size: raise it for this run
+                               # dataset / world size
     min_std: 1.0e-4
     cell_mask_threshold: 0.5   # cells with CARRA2 data in < 50% of the samples are masked
     check_provenance: true

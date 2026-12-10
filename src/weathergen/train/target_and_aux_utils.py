@@ -71,7 +71,14 @@ def get_target_aux_calculator(
         if teacher_run_id is not None:
             teacher_mini_epoch = target_and_aux_calc_params.get("teacher_mini_epoch", -1)
             load_encoder_from_checkpoint(
-                ema_model.ema_model, cf, teacher_run_id, teacher_mini_epoch, device
+                ema_model.ema_model,
+                cf,
+                teacher_run_id,
+                teacher_mini_epoch,
+                device,
+                allow_missing=list(
+                    target_and_aux_calc_params.get("allow_missing_keys") or []
+                ),
             )
 
     elif target_and_aux_calc == "FrozenTeacher":

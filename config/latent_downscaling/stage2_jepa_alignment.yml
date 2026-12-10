@@ -137,10 +137,13 @@ training_config:
           8: {pattern: random, hidden: 0.75}
 
   # V-JEPA 2.1 context loss (cells the student saw); with `distance: mse` also MSE
+  # No warm-up: the `full` strategy (all cells visible, no masked targets) is supervised by
+  # the context loss alone; with a warm-up those samples carry no loss (the SSL loss counts
+  # them in `no_supervision` and stops after JEPA.max_unsupervised_batches in a row).
   context_loss:
     enabled: true
     weight: 1.0
-    warmup_steps: 2000
+    warmup_steps: 0
 
   # V-JEPA 2.1 deep self-supervision. Keep this block UNCHANGED in stages 3 and 4: the kept
   # predictor reads the fusion of these encoder taps.

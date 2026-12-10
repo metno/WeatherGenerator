@@ -11,6 +11,7 @@ import copy
 import json
 from typing import Literal
 
+import numpy as np
 import torch
 from omegaconf import OmegaConf
 
@@ -141,6 +142,37 @@ def select_sample_metadata(sample):
     if len(with_mask) == 0:
         return metas[0]
     return max(with_mask, key=lambda m: m.mask.shape[0])
+
+
+def student_teacher_indices(source2target, sidx, num_teacher: int, target2source=None):
+    """
+    Teacher sample index of every student sample in `sidx`, validated: exactly one
+    correspondence per student, 0 <= index < num_teacher (the default -1 = "no teacher"
+    would otherwise silently select the last teacher sample), and, if `target2source` is
+    given, the teacher sample must list the student as its source (same atmospheric sample).
+    """
+    tidx = []
+    for i in sidx:
+        a = np.asarray(source2target[i]).reshape(-1)
+        if a.size != 1:
+            raise ValueError(
+                f"student sample {i}: {a.size} teacher correspondences ({a.tolist()}), "
+                "exactly one required"
+            )
+        t = int(a[0])
+        if not 0 <= t < num_teacher:
+            raise ValueError(
+                f"student sample {i}: teacher index {t} outside [0, {num_teacher}) "
+                "(no teacher view for this sample: check target_source_correspondence)"
+            )
+        if target2source is not None:
+            back = np.asarray(target2source[t]).reshape(-1).tolist()
+            if back and i not in back:
+                raise ValueError(
+                    f"student sample {i} -> teacher {t}, but teacher {t} belongs to {back}"
+                )
+        tidx.append(t)
+    return tidx
 
 
 def extract_batch_metadata(batch):

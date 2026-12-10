@@ -206,7 +206,14 @@ class FrozenTeacher(EncoderTeacher):
         teacher_model = get_model(teacher_config, "student", teacher_dataset, {})
 
         # Load only encoder weights
-        load_encoder_from_checkpoint(teacher_model, cf, teacher_run_id, teacher_mini_epoch, device)
+        load_encoder_from_checkpoint(
+            teacher_model,
+            cf,
+            teacher_run_id,
+            teacher_mini_epoch,
+            device,
+            allow_missing=list(params.get("allow_missing_keys") or []),
+        )
 
         # Strip to encoder + create fresh heads (modules created here still have to be moved)
         prepare_encoder_teacher(teacher_model, cf.training_config, teacher_config)

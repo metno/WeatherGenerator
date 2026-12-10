@@ -17,10 +17,10 @@ from math import sqrt
 import numpy as np
 import torch
 import tqdm
-from omegaconf import OmegaConf
+from omegaconf import OmegaConf, open_dict
 
 # FSDP2
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, distribute_tensor
 
 import weathergen.common.config as config
 from weathergen.common.config import Config
@@ -46,6 +46,7 @@ from weathergen.train.jepa_monitor import JepaMonitor
 from weathergen.train.latent_decoder import attach_latent_decoder
 from weathergen.train.loss_calculator import LossCalculator
 from weathergen.train.lr_scheduler import LearningRateScheduler, optimizer_param_groups
+from weathergen.train.target_and_aux_ssl_teacher import EMATeacher
 from weathergen.train.target_and_aux_utils import get_target_aux_calculator
 from weathergen.train.trainer_base import TrainerBase
 from weathergen.train.utils import (
@@ -85,6 +86,7 @@ class Trainer(TrainerBase):
         self.ema_model = None
         self.grad_scaler: torch.amp.GradScaler | NoOpGradScaler = NoOpGradScaler()
         self.last_grad_norm = None
+        self._skipped_steps = 0
         self.loss_calculator: LossCalculator | None = None
         self.loss_calculator_val: LossCalculator | None = None
         self.lr_scheduler: LearningRateScheduler | None = None
@@ -354,6 +356,9 @@ class Trainer(TrainerBase):
         # get target_aux calculators for different loss terms
         self.target_and_aux_calculators = self.get_target_aux_calculators(self.training_cfg)
         self.target_and_aux_calculators_val = self.get_target_aux_calculators(self.validation_cfg)
+        # resumed run: SSL EMA teachers continue from their saved state
+        if run_id_contd is not None:
+            self.restore_ssl_teachers(run_id_contd, mini_epoch_contd)
 
         # [PARAMS] parameter summary in the log (total / trainable per part; full-model counts
         # also with FSDP, where parameter shapes are the global ones)
@@ -466,6 +471,111 @@ class Trainer(TrainerBase):
         # already gone away, and the ranks never exit.
         if torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()
+
+    def _has_ema(self) -> bool:
+        """Validation EMA or an SSL EMA teacher (updated after optimizer steps)."""
+        if self.validate_with_ema:
+            return True
+        calcs = list((self.target_and_aux_calculators or {}).values())
+        calcs += list((self.target_and_aux_calculators_val or {}).values())
+        return any(isinstance(c, EMATeacher) for c in calcs)
+
+    def _grad_scale(self) -> float | None:
+        """Current loss scale of an enabled GradScaler, None otherwise."""
+        gs = self.grad_scaler
+        if isinstance(gs, torch.amp.GradScaler) and gs.is_enabled():
+            return float(gs.get_scale())
+        return None
+
+    def ssl_teacher_files(self, run_id: str, mini_epoch: int | None, name=None) -> dict:
+        """{loss name: checkpoint file of its SSL EMA teacher} for a run / mini-epoch."""
+        tag = "latest" if mini_epoch is None or mini_epoch == -1 else f"chkpt{mini_epoch:05d}"
+        tag += ("_" + name) if name is not None else ""
+        base = config.get_path_model(self.cf, run_id=run_id)
+        return {
+            loss: base / f"{run_id}_{tag}_ssl_teacher_{loss}.chkpt"
+            for loss, c in (self.target_and_aux_calculators or {}).items()
+            if isinstance(c, EMATeacher)
+        }
+
+    @staticmethod
+    def _plain_key(key: str) -> str:
+        return key.replace("module.", "").replace("_orig_mod.", "")
+
+    def save_ssl_teachers(self, mini_epoch: int, name=None) -> None:
+        """
+        SSL EMA teacher state next to the student checkpoint. Collective with FSDP (full
+        tensors are gathered on all ranks), written by the root rank.
+        """
+        files = self.ssl_teacher_files(self.cf.general.run_id, mini_epoch, name)
+        for loss, path in files.items():
+            teacher = self.target_and_aux_calculators[loss]
+            full = {}
+            for key, val in teacher.ema_model.ema_model.state_dict().items():
+                val = val.full_tensor() if isinstance(val, DTensor) else val
+                if is_root():
+                    full[self._plain_key(key)] = val.detach().cpu()
+            if not is_root():
+                continue
+            state = {
+                "state_dict": full,
+                "istep": int(self.cf.general.istep),
+                "batch_size": int(teacher.batch_size),
+            }
+            tmp = path.with_name(path.stem + "_tmp.chkpt")
+            torch.save(state, tmp)
+            tmp.replace(path)
+            logger.info(f"Saved SSL EMA teacher {loss} to {path}")
+
+    def restore_ssl_teachers(self, run_id: str, mini_epoch: int | None) -> None:
+        """
+        Resumed run: the SSL EMA teachers continue from their saved averages (and are not
+        re-initialised from the student). Only when continuing a run (run_id_contd), never for
+        a new run initialised from pretrained weights. All ranks read the file.
+        """
+        for loss, path in self.ssl_teacher_files(str(run_id), mini_epoch).items():
+            teacher = self.target_and_aux_calculators[loss]
+            if not path.exists():
+                if is_root():
+                    logger.warning(
+                        f"SSL EMA teacher {loss}: no teacher state {path.name} (checkpoint of "
+                        "an older code version): the teacher restarts from the student weights"
+                    )
+                continue
+            state = torch.load(path, map_location="cpu", weights_only=True)
+            saved = state["state_dict"]
+            ema = teacher.ema_model.ema_model
+            target = {self._plain_key(k): v for k, v in ema.state_dict().items()}
+            missing = sorted(set(target) - set(saved))
+            unexpected = sorted(set(saved) - set(target))
+            if missing or unexpected:
+                raise RuntimeError(
+                    f"SSL EMA teacher {loss}: {path.name} does not match the teacher "
+                    f"(missing {missing[:5]}, unexpected {unexpected[:5]})"
+                )
+            with torch.no_grad():
+                for key, val in target.items():
+                    src = saved[key]
+                    if tuple(src.shape) != tuple(val.shape):
+                        raise RuntimeError(
+                            f"SSL EMA teacher {loss}: {key} has shape {tuple(src.shape)} in "
+                            f"{path.name}, {tuple(val.shape)} in the teacher"
+                        )
+                    if isinstance(val, DTensor):
+                        src = distribute_tensor(
+                            src.to(val.device, val.dtype), val.device_mesh, val.placements
+                        )
+                        val.copy_(src)
+                    else:
+                        val.copy_(src.to(val.device, val.dtype))
+            for p in ema.parameters():
+                p.requires_grad = False
+            ema.eval()
+            if is_root():
+                logger.info(
+                    f"SSL EMA teacher {loss}: restored from {path.name} (saved at istep "
+                    f"{state.get('istep')}, resuming at istep {self.cf.general.istep})"
+                )
 
     def latent_flow_module(self):
         """The latent flow head (model/latent_flow.py) of the model, or None."""
@@ -584,11 +694,8 @@ class Trainer(TrainerBase):
             )
             batch_size = self.batch_size_per_gpu
         else:
-            loader, calcs, mode_cfg = (
-                self.data_loader_validation,
-                self.target_and_aux_calculators_val,
-                self.validation_cfg,
-            )
+            loader, mode_cfg = self.calibration_loader(scfg)
+            calcs = self.target_and_aux_calculators_val
             batch_size = self.batch_size_validation_per_gpu
         if calcs is None or not any("Teacher" in type(c).__name__ for c in calcs.values()):
             raise RuntimeError(
@@ -632,6 +739,63 @@ class Trainer(TrainerBase):
             )
         self.model.train()
         return total
+
+    def calibration_loader(self, scfg):
+        """
+        Data loader over the independent calibration period of the statistics
+        (latent_flow.stats.calibration): the validation set-up (masking, teacher) on other
+        dates. Overlap with the validation / test periods is an error, overlap with the
+        training period a warning (smaller residuals).
+        """
+        from weathergen.common.config import _sanitize_start_end_time_keys, str_to_datetime64
+
+        cal = scfg.get("calibration", None) or {}
+        if not cal.get("start_date") or not cal.get("end_date"):
+            raise ValueError(
+                "latent_flow.stats.dataset calibration needs stats.calibration.start_date / "
+                "end_date (a period outside training, validation and test)"
+            )
+        t0, t1 = str_to_datetime64(cal["start_date"]), str_to_datetime64(cal["end_date"])
+        assert t0 < t1, "latent_flow: calibration start_date must be before end_date"
+
+        def overlaps(mode_cfg):
+            if mode_cfg is None or mode_cfg.get("start_date", None) is None:
+                return False
+            a = str_to_datetime64(mode_cfg.start_date)
+            b = str_to_datetime64(mode_cfg.end_date)
+            return a <= t1 and t0 <= b
+
+        for name, mcfg in (
+            ("validation", self.validation_cfg),
+            ("test", getattr(self, "test_cfg", None)),
+        ):
+            if overlaps(mcfg):
+                raise ValueError(
+                    f"latent_flow: the calibration period {t0} - {t1} overlaps the {name} "
+                    "period: CARRA2 targets of evaluation dates would enter the statistics"
+                )
+        if overlaps(self.training_cfg):
+            logger.warning(
+                "latent_flow: the calibration period overlaps the training period (smaller "
+                "residuals of the fitted predictor there)"
+            )
+        mode_cfg = copy.deepcopy(self.validation_cfg)
+        with open_dict(mode_cfg):
+            mode_cfg.start_date = cal["start_date"]
+            mode_cfg.end_date = cal["end_date"]
+            mode_cfg.samples_per_mini_epoch = int(cal.get("samples_per_mini_epoch", 2000))
+            mode_cfg.shuffle = True
+            _sanitize_start_end_time_keys(mode_cfg)
+        dataset = MultiStreamDataSampler(self.cf, mode_cfg, stage=VAL)
+        loader = torch.utils.data.DataLoader(
+            dataset,
+            batch_size=None,
+            batch_sampler=None,
+            shuffle=False,
+            num_workers=self.cf.data_loading.num_workers,
+            sampler=None,
+        )
+        return loader, mode_cfg
 
     def check_latent_flow_run(self, from_checkpoint: bool) -> None:
         """Trainable / loaded parameters and consistency with the source runs."""
@@ -787,9 +951,20 @@ class Trainer(TrainerBase):
                     if bidx % self.train_logging.metrics == 0:
                         self._log_instant_grad_norms(TRAIN)
 
-                # optimizer step
+                # optimizer step. With EMA models (SSL EMA teacher, validation EMA), the
+                # scale of the GradScaler shows whether the step was taken (it skips the
+                # step and lowers the scale on non-finite gradients): EMAs follow taken
+                # steps only
+                scale_before = self._grad_scale() if self._has_ema() else None
                 self.grad_scaler.step(self.optimizer)
                 self.grad_scaler.update()
+                step_taken = scale_before is None or self._grad_scale() >= scale_before
+                if not step_taken:
+                    self._skipped_steps += 1
+                    logger.warning(
+                        f"istep={self.cf.general.istep}: optimizer step skipped (non-finite "
+                        f"gradients, {self._skipped_steps} so far): EMA models not updated"
+                    )
 
                 # update learning rate
                 self.lr_scheduler.step()
@@ -797,17 +972,18 @@ class Trainer(TrainerBase):
                 batch_size_total = self.get_batch_size_total(self.batch_size_per_gpu)
                 step = batch_size_total * self.cf.general.istep
 
-                [
-                    target_aux.update_state_post_opt_step(step, batch, self.model)
-                    for _, target_aux in self.target_and_aux_calculators.items()
-                ]
-                [
-                    target_aux.update_state_post_opt_step(step, batch, self.model)
-                    for _, target_aux in self.target_and_aux_calculators_val.items()
-                ]
+                if step_taken:
+                    [
+                        target_aux.update_state_post_opt_step(step, batch, self.model)
+                        for _, target_aux in self.target_and_aux_calculators.items()
+                    ]
+                    [
+                        target_aux.update_state_post_opt_step(step, batch, self.model)
+                        for _, target_aux in self.target_and_aux_calculators_val.items()
+                    ]
 
             # EMA update
-            if self.validate_with_ema:
+            if self.validate_with_ema and step_taken:
                 self.ema_model.update(self.cf.general.istep * batch_size_total, batch_size_total)
 
             self.perf_tracker.step(
@@ -1026,6 +1202,7 @@ class Trainer(TrainerBase):
 
             # save config
             config.save(self.cf, mini_epoch)
+        self.save_ssl_teachers(mini_epoch, name)
 
     def _log(self, stage: Stage):
         """

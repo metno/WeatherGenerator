@@ -18,6 +18,7 @@ from omegaconf import DictConfig
 
 import weathergen.train.loss_modules.loss_functions as loss_fns
 from weathergen.train.loss_modules.loss_module_base import LossModuleBase, LossValues
+from weathergen.train.utils import student_teacher_indices
 from weathergen.utils.train_logger import Stage
 
 logger = logging.getLogger(__name__)
@@ -96,6 +97,15 @@ class LossLatentSSLStudentTeacher(LossModuleBase):
         assert self.jepa_distance in ("l1", "mse"), f"JEPA distance {self.jepa_distance!r}"
         if self.jepa_distance != "l1":
             assert self.jepa_ml, "JEPA distance mse is implemented for multilevel_transformer"
+        # levels that may be absent (else a positively weighted missing level is an error)
+        self.jepa_optional_levels = {
+            int(x) for x in ((jepa_conf or {}).get("optional_levels", None) or [])
+        }
+        self.max_unsupervised_batches = int(
+            (jepa_conf or {}).get("max_unsupervised_batches", 100) or 0
+        )
+        self._unsupervised_run = 0
+        self._warned_unsupervised = False
         if self.jepa_ml:
             self.jepa_level_weights = {
                 int(k): float((v or {}).get("weight", 1.0)) for k, v in jepa_conf.levels.items()
@@ -216,7 +226,7 @@ class LossLatentSSLStudentTeacher(LossModuleBase):
         deep SSL representations (a_k = deep_ssl.level_weights; one representation, a=1,
         without deep SSL).
         """
-        source2target, output_info, _, _ = metadata
+        source2target, output_info, target2source, _ = metadata
         weight_jepa = self.losses["JEPA"][0]
         ctx_weight, warmup = self._context_weight(istep)
         has_context = self.context_loss_weight > 0.0
@@ -225,7 +235,6 @@ class LossLatentSSLStudentTeacher(LossModuleBase):
         t_latent = targets.latent
         # samples that take part in the JEPA loss
         sidx = [i for i, info in enumerate(output_info) if "JEPA" in info.global_params["loss"]]
-        tidx = [int(np.asarray(source2target[i]).reshape(-1)[0]) for i in sidx]
 
         if self.level_weights is not None:
             assert "JEPA_deep" in p_latent and "JEPA_deep" in t_latent, (
@@ -237,6 +246,31 @@ class LossLatentSSLStudentTeacher(LossModuleBase):
             t_reps = {lvl: [x] for lvl, x in t_latent["JEPA"].items()}
             rep_w = [1.0]
 
+        # validated student -> teacher pairing (no -1 / out-of-range / foreign teacher)
+        t_any = next((reps[0] for reps in t_reps.values() if reps), None)
+        num_teacher = int(t_any.shape[0]) if t_any is not None else 0
+        tidx = student_teacher_indices(source2target, sidx, num_teacher, target2source)
+
+        # configured levels with a positive weight must exist on both sides (a missing level
+        # is a configuration error, not an empty mask)
+        missing = {
+            lvl: ("student" if lvl not in s_reps else "") + ("teacher" if lvl not in t_reps else "")
+            for lvl, w in self.jepa_level_weights.items()
+            if w > 0.0
+            and lvl not in self.jepa_optional_levels
+            and (lvl not in s_reps or lvl not in t_reps)
+        }
+        if missing:
+            raise ValueError(
+                f"multi-level JEPA: positively weighted level(s) missing ({{level: side}}): "
+                f"{missing}; set their weight to 0 or list them in JEPA.optional_levels"
+            )
+        if not any(
+            w > 0.0 and lvl in s_reps and lvl in t_reps
+            for lvl, w in self.jepa_level_weights.items()
+        ):
+            raise ValueError("multi-level JEPA: no positively weighted level in the objective")
+
         hidden_all = p_latent["JEPA_hidden"]
         valid_all = t_latent.get("JEPA_valid", {})
 
@@ -246,6 +280,9 @@ class LossLatentSSLStudentTeacher(LossModuleBase):
             losses_all["context"] = 0.0
             losses_all["context_warmup"] = warmup
         per_sample_total = None
+        # supervision of this batch: some positively weighted term with a non-empty selection
+        supervised = False
+        trainable = False
 
         for lvl, w_lvl in sorted(self.jepa_level_weights.items()):
             key = f"hl{lvl}"
@@ -279,6 +316,12 @@ class LossLatentSSLStudentTeacher(LossModuleBase):
             for k, (a_k, s_x, t_x) in enumerate(zip(rep_w, s_reps[lvl], t_reps[lvl], strict=True)):
                 s_x = s_x[sidx]
                 t_x = t_x[tidx].to(s_x.dtype)
+                trainable = trainable or s_x.requires_grad
+                if w_lvl > 0.0 and a_k > 0.0:
+                    supervised = supervised or (weight_jepa > 0.0 and bool(m_jepa.any()))
+                    supervised = supervised or (
+                        has_context and ctx_weight > 0.0 and bool(m_ctx.any())
+                    )
                 l_j, per_s = _masked_l1_per_sample(s_x, t_x, m_jepa, metric=self.jepa_distance)
                 term = weight_jepa * l_j
                 jepa_lvl += a_k * l_j.item()
@@ -324,7 +367,33 @@ class LossLatentSSLStudentTeacher(LossModuleBase):
                 else:
                     losses_all[f"JEPA_{name}"] = 0.0
 
+        losses_all["no_supervision"] = 0.0 if supervised else 1.0
+        self._track_supervision(supervised, trainable, istep)
         return LossValues(loss=loss, losses_all=losses_all, stddev_all={})
+
+    def _track_supervision(self, supervised: bool, trainable: bool, istep: int) -> None:
+        """
+        Batches without any positively weighted, non-empty JEPA / context term carry no
+        learning signal (e.g. fully visible samples while the context loss warms up from 0).
+        Reported once; `JEPA.max_unsupervised_batches` consecutive ones (trainable student
+        only) are an error: the configuration produces no learning signal.
+        """
+        if supervised or not trainable:
+            self._unsupervised_run = 0
+            return
+        self._unsupervised_run += 1
+        if not self._warned_unsupervised:
+            self._warned_unsupervised = True
+            logger.warning(
+                f"multi-level JEPA istep={istep}: batch without supervision (no hidden cells "
+                "with a JEPA weight and no context term with a positive weight); counted as "
+                "losses_all['no_supervision']"
+            )
+        if 0 < self.max_unsupervised_batches <= self._unsupervised_run:
+            raise RuntimeError(
+                f"multi-level JEPA: {self._unsupervised_run} consecutive batches without "
+                "supervision (mask plan / context-loss warm-up give no learning signal)"
+            )
 
     def _distance_weights(self, lvl, hidden, m_ctx) -> torch.Tensor:
         """

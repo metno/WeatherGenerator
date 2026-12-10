@@ -15,8 +15,8 @@ Pipeline (CARRA2 downscaler, stages 1-2 unchanged):
     Z     = E_C(Y)                       frozen CARRA2 autoencoder encoder (FrozenTeacher)
     Z_hat = P(S(X))                      frozen JEPA student S + predictor P (ERA5 + satellites)
     R     = (Z - Z_hat - mu) / s         standardised latent residual, per latent channel;
-                                         mu, s from the statistics pass (held-out data by
-                                         default, `stats.dataset`)
+                                         mu, s from the statistics pass (an independent
+                                         calibration period, `stats.dataset`)
     R_t   = (1 - t) eps + t R            eps ~ N(0, I), t in [0, 1] (0 = noise, 1 = data)
     L_FM  = E || v(R_t, t | Z_hat, H) - (R - eps) ||^2   (cells with CARRA2 data)
 
@@ -90,8 +90,14 @@ LATENT_FLOW_DEFAULTS: dict = {
     "stats": {
         # estimate the statistics before training when no statistics are found
         "estimate": True,
-        # dataset of the estimate: validation (held-out residuals, default) | training
-        "dataset": "validation",
+        # dataset of the estimate (CARRA2 targets enter the statistics, so never the
+        # validation / test data):
+        #   calibration: an independent period (`calibration` below), held out from the JEPA
+        #                training (realistic residual sizes) and from validation / test
+        #   training   : the training period (residuals of the fitted predictor are smaller
+        #                than on unseen data: the ensemble tends to be under-dispersive)
+        "dataset": "calibration",
+        "calibration": {"start_date": None, "end_date": None, "samples_per_mini_epoch": 2000},
         # samples per rank; capped by the dataset of one rank
         # (samples_per_mini_epoch of that dataset / world size)
         "num_samples": 2000,
@@ -173,7 +179,12 @@ def latent_flow_cfg(cf) -> dict | None:
     assert cfg["cond_norm"] in ("standardize", "layernorm"), f"cond_norm {cfg['cond_norm']}"
     assert cfg["time_sampling"]["type"] in ("logit_normal", "uniform")
     assert cfg["sampler"]["method"] in ("heun", "euler")
-    assert cfg["stats"]["dataset"] in ("validation", "training"), cfg["stats"]["dataset"]
+    ds = cfg["stats"]["dataset"]
+    if ds not in ("calibration", "training"):
+        raise ValueError(
+            f"latent_flow.stats.dataset {ds!r}: use calibration (independent period) or "
+            "training; validation / test data must not enter the statistics"
+        )
     return cfg
 
 
@@ -901,7 +912,9 @@ def latent_flow_target(targets_and_auxs: dict, metadata, level: int):
     Z      : raw teacher latent at `level` (JEPA target_norm none), (B_student, N, D)
     valid  : (B_student, N) bool, cells with teacher input (CARRA2 data)
     """
-    source2target, output_info, _, _ = metadata
+    from weathergen.train.utils import student_teacher_indices
+
+    source2target, output_info, target2source, _ = metadata
     for out in targets_and_auxs.values():
         lat = getattr(out, "latent", None)
         if not isinstance(lat, dict) or not isinstance(lat.get("JEPA", None), dict):
@@ -916,7 +929,9 @@ def latent_flow_target(targets_and_auxs: dict, metadata, level: int):
             valid = valid_all[-1]
         else:
             valid = torch.ones(z.shape[:2], dtype=torch.bool, device=z.device)
-        tidx = [int(np.asarray(source2target[i]).reshape(-1)[0]) for i in range(len(output_info))]
+        tidx = student_teacher_indices(
+            source2target, range(len(output_info)), int(z.shape[0]), target2source
+        )
         tidx_t = torch.as_tensor(tidx, device=z.device)
         return z.index_select(0, tidx_t), valid.to(z.device).index_select(0, tidx_t)
     return None

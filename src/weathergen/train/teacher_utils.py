@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 
 import torch
@@ -131,11 +132,18 @@ def load_encoder_from_checkpoint(
     teacher_run_id: str,
     teacher_mini_epoch: int | None,
     device: torch.device | str,
+    allow_missing: list[str] | None = None,
 ) -> None:
     """Load only encoder weights from a checkpoint into a model.
 
-    Filters checkpoint to encoder.* and latent_pre_norm* keys only, then loads with
-    strict=False. Moves the model to the given device afterwards.
+    Filters checkpoint to encoder.* and latent_pre_norm* keys only and loads them. Every
+    encoder.* / latent_pre_norm* parameter and persistent buffer of the model must come from
+    the checkpoint (a missing one would stay randomly initialised in a frozen teacher):
+    missing keys are an error unless they match a regex in `allow_missing` (components
+    intentionally not loaded). Encoder keys of the checkpoint the model does not have are an
+    error too (architecture mismatch), except the embedders of streams the model does not
+    encode (the teacher is built on a subset of the run's streams). Shape mismatches raise
+    in load_state_dict. Moves the model to the given device afterwards.
     """
     path_run = Path(cf.get("model_path", get_path_model(run_id=teacher_run_id))) / teacher_run_id
     mini_epoch_id = (
@@ -148,19 +156,46 @@ def load_encoder_from_checkpoint(
     params = torch.load(path_run / filename, map_location="cpu", mmap=True, weights_only=True)
 
     # Filter to encoder + latent_pre_norm only
+    prefixes = ("encoder.", "latent_pre_norm")
     encoder_params = {
-        k: v for k, v in params.items() if k.startswith(("encoder.", "latent_pre_norm"))
+        k.removeprefix("module."): v
+        for k, v in params.items()
+        if k.removeprefix("module.").startswith(prefixes)
     }
 
     mkeys, ukeys = model.load_state_dict(encoder_params, strict=False)
     model.to(device)
 
+    allow = [re.compile(p) for p in (allow_missing or [])]
+    missing = [k for k in mkeys if k.startswith(prefixes) and not any(p.match(k) for p in allow)]
+    embed_prefix = "encoder.embed_engine.embeds."
+    model_embeds = {
+        k[len(embed_prefix) :].split(".")[0]
+        for k in model.state_dict()
+        if k.startswith(embed_prefix)
+    }
+    unexpected = [
+        k
+        for k in ukeys
+        if k.startswith(prefixes)
+        and not (
+            k.startswith(embed_prefix) and k[len(embed_prefix) :].split(".")[0] not in model_embeds
+        )
+    ]
+    if missing or unexpected:
+        raise RuntimeError(
+            f"Teacher: encoder checkpoint {filename} does not match the teacher encoder: "
+            f"{len(missing)} missing (e.g. {missing[:6]}), {len(unexpected)} unexpected "
+            f"(e.g. {unexpected[:6]}). A partly loaded frozen teacher would stay partly "
+            "random; list intentionally excluded parameters in allow_missing_keys."
+        )
+
     logging.info(f"Teacher: Loaded encoder weights from checkpoint {filename}")
-    if mkeys is not None:
-        logger.info(f"Number of missing keys: {len(mkeys)}")
+    if mkeys:
+        logger.info(f"Number of missing keys (allowed / non-encoder): {len(mkeys)}")
         logger.debug(f"Missing keys: {mkeys}")
-    if ukeys is not None:
+    if ukeys:
         logger.info(f"Number of unused keys: {len(ukeys)}")
         logger.debug(f"Unused keys: {ukeys}")
-    if mkeys is None and ukeys is None:
+    if not mkeys and not ukeys:
         logger.info("All keys in checkpoint matched successfully.")

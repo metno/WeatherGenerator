@@ -39,7 +39,7 @@ on (the flow is conditioned on the student's hl8 tokens).
 ## The latent flow (`latent_flow` block, model/latent_flow.py)
 
 ```
-R    = (Z - Z_hat - mu) / s                        mu, s: per channel, validation set
+R    = (Z - Z_hat - mu) / s                        mu, s: per channel, calibration period
 R_t  = (1 - t) eps + t R                           eps ~ N(0, I), t ~ logit-normal
 L_FM = || v(R_t, t | Z_hat, H) - (R - eps) ||^2    masked to cells with CARRA2 data
 dR/dt = v(R, t | Z_hat, H), t: 0 -> 1 (Heun, 16 steps), Z^(m) = Z_hat + mu + s R_1^(m)
@@ -57,9 +57,12 @@ standardize`): unlike a per-token LayerNorm it keeps the magnitude differences b
 Statistics (mu, s, conditioning statistics, static cell mask): looked up in order in
 `latent_flow.stats_file`, this run's model directory, the continued / inference run,
 `stats_from_run`, the init_from source of `latent_flow.*`; else estimated before training
-on `stats.dataset` (validation by default: held-out residuals of the fitted predictor;
-training-set residuals are too small and would make the ensemble under-dispersive) and
-always written to `<model dir>/<run_id>/latent_flow_stats.npz` with provenance (AE / JEPA
+on `stats.dataset`: `calibration` (default) = an independent period
+`stats.calibration.{start_date, end_date}`, held-out residuals of the fitted predictor that
+are not the validation / test dates (overlap is an error, so validation scores stay
+unbiased); `training` = training-set residuals (too small, under-dispersive ensemble);
+`validation` is rejected. The statistics are
+written to `<model dir>/<run_id>/latent_flow_stats.npz` with provenance (AE / JEPA
 run, dataset, samples). Loading checks the geometry and the AE / JEPA runs. A trained flow
 without statistics (inference, stage 4) is an error, never a silent mu = 0, s = 1.
 Cells with CARRA2 data in fewer than `stats.cell_mask_threshold` of the samples (padding)

@@ -122,7 +122,7 @@ def test_cfg_disabled_and_defaults():
     assert latent_flow_cfg(OmegaConf.create({"latent_flow": {"enabled": False}})) is None
     cfg = latent_flow_cfg(OmegaConf.create({"latent_flow": {"enabled": True}}))
     assert cfg["net"]["cross_attention"] and cfg["net"]["num_blocks"] == 3
-    assert cfg["stats"]["dataset"] == "validation" and cfg["cond_norm"] == "standardize"
+    assert cfg["stats"]["dataset"] == "calibration" and cfg["cond_norm"] == "standardize"
 
 
 def test_zero_init_untrained_model_is_gaussian_baseline():
@@ -289,7 +289,7 @@ def test_masked_cells_do_not_influence_the_others():
 def test_stats_save_load_roundtrip_and_meta_device(tmp_path):
     flow = _flow(stats=False)
     _acc(flow, np.random.default_rng(2))
-    flow.finalize_stats({"ae_run": "AE", "jepa_run": "JEPA", "dataset": "validation"})
+    flow.finalize_stats({"ae_run": "AE", "jepa_run": "JEPA", "dataset": "calibration"})
     path = tmp_path / STATS_FILENAME
     flow.save_stats(path)
     # FSDP-like: constructed on the meta device, statistics set, buffers rebuilt
@@ -876,7 +876,7 @@ def test_flow_monitor_reports(caplog):
             torch.ones(2, n).bool(),
             torch.randn(2, n, dh),
         )
-        flow.finalize_stats({"ae_run": "AE", "jepa_run": "JEPA", "dataset": "validation"})
+        flow.finalize_stats({"ae_run": "AE", "jepa_run": "JEPA", "dataset": "calibration"})
         mon.log_stats(flow, 2)
         for istep in range(1, 5):
             out = ModelOutput(1)
