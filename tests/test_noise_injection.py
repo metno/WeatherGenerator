@@ -17,16 +17,24 @@ except ImportError:
     flash_attn_stub.flash_attn_varlen_func = None
     with patch.dict(sys.modules, {"flash_attn": flash_attn_stub}):
         from weathergen.model import attention, engines
+        from weathergen.model.noise import (
+            NoiseInjector,
+            combine_member_predictions,
+            get_ae_global_noise_injection_config,
+            get_noise_injection_config,
+            validate_noise_injection_setup,
+        )
+        from weathergen.model.norms import AdaLayerNorm
 else:
     from weathergen.model import attention, engines
-
-from weathergen.model.noise import (
-    NoiseInjector,
-    combine_member_predictions,
-    get_noise_injection_config,
-    validate_noise_injection_setup,
-)
-from weathergen.model.norms import AdaLayerNorm
+    from weathergen.model.noise import (
+        NoiseInjector,
+        combine_member_predictions,
+        get_ae_global_noise_injection_config,
+        get_noise_injection_config,
+        validate_noise_injection_setup,
+    )
+    from weathergen.model.norms import AdaLayerNorm
 
 DIM = 16
 
@@ -280,3 +288,142 @@ def test_fourier_noise_is_computed_in_fp32_under_bf16_autocast():
 
     assert noise.dtype == torch.float32
     assert torch.allclose(noise, reference, atol=1e-4)
+
+
+def _ae_global_config(enabled=True, num_members=2, noise_type="iid"):
+    return OmegaConf.create(
+        {
+            "ae_global_att_dense_rate": 1.0,
+            "ae_global_num_blocks": 2,
+            "ae_global_dim_embed": DIM,
+            "ae_global_num_heads": 2,
+            "ae_global_dropout_rate": 0.0,
+            "ae_global_with_qk_lnorm": True,
+            "ae_global_block_factor": 64,
+            "ae_global_mlp_hidden_factor": 2,
+            "ae_global_trailing_layer_norm": False,
+            "fe_num_blocks": 0,
+            "with_flash_attention": True,
+            "norm_type": "LayerNorm",
+            "norm_eps": 1e-5,
+            "mlp_norm_eps": 1e-5,
+            "attention_dtype": "fp32",
+            "ae_local_num_queries": 1,
+            "rope_2D": noise_type == "fourier",
+            "ae_global_noise_injection": {
+                "enabled": enabled,
+                "num_members": num_members,
+                "noise_channels": 4,
+                "noise_mlp_hidden_dim": 8,
+                "noise_std": 1.0,
+                "noise_type": noise_type,
+                "share_across_levels": True,
+            },
+        }
+    )
+
+
+def _ae_global_engine(enabled=True, noise_type="iid"):
+    torch.manual_seed(0)
+    return engines.GlobalAssimilationEngine(
+        _ae_global_config(enabled=enabled, noise_type=noise_type), num_healpix_cells=6
+    )
+
+
+def _randomise_ae_global_conditioning(engine):
+    with torch.no_grad():
+        for module in engine.ae_global_blocks.modules():
+            if isinstance(module, AdaLayerNorm):
+                module.embed_aux[-1].weight.normal_(std=0.5)
+
+
+def test_ae_global_noise_config_and_validation():
+    assert get_ae_global_noise_injection_config(OmegaConf.create({})) is None
+    assert get_ae_global_noise_injection_config(_ae_global_config(enabled=False)) is None
+    cfg = get_ae_global_noise_injection_config(_ae_global_config())
+    assert cfg["num_members"] == 2
+    assert cfg["share_across_levels"] is True
+
+    # Valid with fe_num_blocks: 0 (auto-encoder / IdentityEngine regime)
+    cf = _ae_global_config()
+    validate_noise_injection_setup(cf, {"MEPS": {"pred_head": {"ens_size": 1}}})
+
+    # Rejects deterministic ensemble heads
+    with pytest.raises(ValueError, match="ens_size: 1"):
+        validate_noise_injection_setup(cf, {"MEPS": {"pred_head": {"ens_size": 2}}})
+
+    # Rejects ae_global_num_blocks: 0
+    cf_zero = _ae_global_config()
+    cf_zero.ae_global_num_blocks = 0
+    with pytest.raises(ValueError, match="ae_global_num_blocks"):
+        validate_noise_injection_setup(cf_zero, {})
+
+    # Rejects fourier without rope_2D
+    cf_fourier = _ae_global_config(noise_type="fourier")
+    cf_fourier.rope_2D = False
+    with pytest.raises(ValueError, match="rope_2D"):
+        validate_noise_injection_setup(cf_fourier, {})
+
+    # Rejects enabling both fe_noise_injection and ae_global_noise_injection
+    cf_both = _ae_global_config()
+    cf_both.fe_noise_injection = {"enabled": True, "num_members": 2}
+    with pytest.raises(ValueError, match="Cannot enable both"):
+        validate_noise_injection_setup(cf_both, {})
+
+
+def test_ae_global_engine_without_noise_is_unchanged():
+    engine = _ae_global_engine(enabled=False)
+
+    assert engine.noise_injector is None
+    assert not any(isinstance(m, AdaLayerNorm) for m in engine.modules())
+
+
+def test_ae_global_engine_zero_init_diverge_grads_and_reset():
+    engine = _ae_global_engine()
+    tokens = _member_tokens()
+
+    # Zero-initialised conditioning produces identical members
+    out_init = engine(tokens)
+    assert torch.allclose(out_init[0], out_init[1])
+
+    # Gradients flow into zero-initialised AdaLayerNorm projections
+    out_init.square().sum().backward()
+    grads = [
+        m.embed_aux[-1].weight.grad.abs().sum()
+        for m in engine.ae_global_blocks.modules()
+        if isinstance(m, AdaLayerNorm)
+    ]
+    assert grads and all(g > 0 for g in grads)
+
+    # Members diverge once conditioning weights are non-zero
+    _randomise_ae_global_conditioning(engine)
+    out = engine(tokens)
+    assert not torch.allclose(out[0], out[1])
+
+    # reset_noise_conditioning restores zero-init after global reset_parameters
+    for module in engine.modules():
+        if isinstance(module, torch.nn.Linear | torch.nn.LayerNorm):
+            module.reset_parameters()
+    assert not torch.allclose(*engine(tokens))
+
+    engine.reset_noise_conditioning()
+    assert torch.allclose(*engine(tokens))
+
+
+def test_shared_fourier_field_matches_across_levels():
+    torch.manual_seed(0)
+    injector = NoiseInjector(4, 8, noise_type="fourier", length_scales_km=[200.0])
+    field = injector.sample_fourier_field(batch=2, device=torch.device("cpu"))
+
+    coords_coarse = _lat_lon_along_meridian([0.0, 200.0, 400.0])
+    coords_fine = _lat_lon_along_meridian([0.0, 25.0, 200.0, 225.0, 400.0])
+
+    n_coarse = injector.smooth_noise(torch.zeros(2, 3, DIM), coords_coarse, fourier_field=field)
+    n_fine = injector.smooth_noise(torch.zeros(2, 5, DIM), coords_fine, fourier_field=field)
+
+    # Coincident cell centres evaluate the exact same continuous 3D random field
+    assert torch.allclose(n_coarse[:, 0], n_fine[:, 0], atol=1e-5)
+    assert torch.allclose(n_coarse[:, 1], n_fine[:, 2], atol=1e-5)
+    assert torch.allclose(n_coarse[:, 2], n_fine[:, 4], atol=1e-5)
+    # Different members get different fields
+    assert not torch.allclose(n_coarse[0], n_coarse[1])

@@ -35,6 +35,20 @@ ae_global_att_dense_rate: 1.0
 ae_global_block_factor: 64
 ae_global_mlp_hidden_factor: 2
 ae_global_trailing_layer_norm: False
+# AIFS-CRPS-style noise injection inside GlobalAssimilationEngine (for probabilistic auto-encoding /
+# downscaling with IdentityEngine / fe_num_blocks: 0). Mutually exclusive with fe_noise_injection.
+# Requires ae_global_num_blocks > 0, pred_head.ens_size: 1 for all streams and an ensemble loss.
+ae_global_noise_injection:
+  enabled: False
+  num_members: 2
+  noise_channels: 4
+  noise_mlp_hidden_dim: 32
+  noise_std: 1.0
+  # "iid": independent per latent cell; "fourier": spatially smooth random field (needs rope_2D)
+  noise_type: iid
+  length_scales_km: [150.0, 500.0]  # fourier only: correlation length(s), mixed if several
+  num_fourier_features: 256         # fourier only
+  share_across_levels: True         # fourier + multi-res only: evaluate one 3D field on all levels
 
 ae_aggregation_num_blocks: 0
 ae_aggregation_num_heads: 32

@@ -31,6 +31,7 @@ from weathergen.model.embeddings import (
 from weathergen.model.layers import MLP
 from weathergen.model.noise import (
     NoiseInjector,
+    get_ae_global_noise_injection_config,
     get_noise_injection_config,
     zero_init_noise_conditioning,
 )
@@ -495,6 +496,20 @@ class GlobalAssimilationEngine(torch.nn.Module):
 
         self.ae_global_blocks = torch.nn.ModuleList()
 
+        self.noise_injector = None
+        dim_aux = None
+        noise_cfg = get_ae_global_noise_injection_config(cf)
+        if noise_cfg is not None:
+            self.noise_injector = NoiseInjector(
+                noise_cfg["noise_channels"],
+                noise_cfg["noise_mlp_hidden_dim"],
+                noise_cfg["noise_std"],
+                noise_type=noise_cfg["noise_type"],
+                length_scales_km=noise_cfg["length_scales_km"],
+                num_fourier_features=noise_cfg["num_fourier_features"],
+            )
+            dim_aux = self.noise_injector.dim_embed
+
         global_rate = int(1 / self.cf.ae_global_att_dense_rate)
         for i in range(self.cf.ae_global_num_blocks):
             ## Alternate between local and global attention
@@ -510,6 +525,7 @@ class GlobalAssimilationEngine(torch.nn.Module):
                         with_flash=self.cf.with_flash_attention,
                         norm_type=self.cf.norm_type,
                         qk_norm_type=self.cf.get("qk_norm_type", self.cf.norm_type),
+                        dim_aux=dim_aux,
                         norm_eps=self.cf.norm_eps,
                         attention_dtype=get_dtype(self.cf.attention_dtype),
                         with_2d_rope=self.cf.get("rope_2D", False),
@@ -527,6 +543,7 @@ class GlobalAssimilationEngine(torch.nn.Module):
                         with_flash=self.cf.with_flash_attention,
                         norm_type=self.cf.norm_type,
                         qk_norm_type=self.cf.get("qk_norm_type", self.cf.norm_type),
+                        dim_aux=dim_aux,
                         norm_eps=self.cf.norm_eps,
                         attention_dtype=get_dtype(self.cf.attention_dtype),
                         with_2d_rope=self.cf.get("rope_2D", False),
@@ -541,16 +558,35 @@ class GlobalAssimilationEngine(torch.nn.Module):
                     dropout_rate=self.cf.ae_global_dropout_rate,
                     hidden_factor=self.cf.ae_global_mlp_hidden_factor,
                     norm_type=self.cf.norm_type,
+                    dim_aux=dim_aux,
                     norm_eps=self.cf.mlp_norm_eps,
                 )
             )
         if self.cf.get("ae_global_trailing_layer_norm", False):
             self.ae_global_blocks.append(torch.nn.LayerNorm(dim_embed, elementwise_affine=False))
 
-    def forward(self, tokens, coords=None):
-        aux_info = None
+        if self.noise_injector is not None and len(self.ae_global_blocks) == 0:
+            raise ValueError("Noise injection requires global assimilation engine blocks.")
+        self.reset_noise_conditioning()
+
+    def reset_noise_conditioning(self):
+        """(Re-)initialise noise conditioning; also needed after a global reset_parameters()."""
+        if self.noise_injector is None:
+            return
+        self.noise_injector.reset_parameters()
+        zero_init_noise_conditioning(self.ae_global_blocks)
+
+    def forward(self, tokens, coords=None, fourier_field=None):
+        aux_info = (
+            self.noise_injector(tokens, coords, fourier_field=fourier_field)
+            if self.noise_injector is not None
+            else None
+        )
         for block in self.ae_global_blocks:
-            tokens = checkpoint(block, tokens, coords, aux_info, use_reentrant=False)
+            if isinstance(block, torch.nn.modules.normalization.LayerNorm):
+                tokens = checkpoint(block, tokens, use_reentrant=False)
+            else:
+                tokens = checkpoint(block, tokens, coords, aux_info, use_reentrant=False)
         return tokens
 
 

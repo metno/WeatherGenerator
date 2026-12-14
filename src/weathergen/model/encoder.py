@@ -28,6 +28,7 @@ from weathergen.model.engines import (
 
 # from weathergen.model.model import ModelParams
 from weathergen.model.latent_cascade import LatentCascade
+from weathergen.model.noise import get_ae_global_noise_injection_config
 from weathergen.model.parametrised_prob_dist import LatentInterpolator
 from weathergen.model.positional_encoding import positional_encoding_harmonic
 
@@ -111,6 +112,11 @@ class EncoderModule(torch.nn.Module):
         self.ae_aggregation_engine = QueryAggregationEngine(cf, self.num_healpix_cells, dim_embed)
 
         # global assimilation engine
+        ae_noise_cfg = get_ae_global_noise_injection_config(cf)
+        self.num_noise_members = ae_noise_cfg["num_members"] if ae_noise_cfg is not None else 1
+        self._share_noise_across_levels = (
+            bool(ae_noise_cfg["share_across_levels"]) if ae_noise_cfg is not None else False
+        )
         self.ae_global_engine = GlobalAssimilationEngine(cf, self.num_healpix_cells, dim_embed)
 
         # multi-resolution latent: modules of the coarser levels, keyed by str(level).
@@ -276,6 +282,14 @@ class EncoderModule(torch.nn.Module):
             q += list(self._q_cells_param_dict.values())
         return q
 
+    def reset_noise_conditioning(self) -> None:
+        """(Re-)initialise global assimilation noise conditioning on all latent levels."""
+        engines = [self.ae_global_engine]
+        if self.multi_level:
+            engines += list(self._ae_global_per_level.values())
+        for engine in engines:
+            engine.reset_noise_conditioning()
+
     def _checkpoint(self, fn, *args, **kwargs):
         if self._use_checkpoint:
             return checkpoint(fn, *args, **kwargs)
@@ -301,6 +315,11 @@ class EncoderModule(torch.nn.Module):
             self.assimilate_local, model_params, stream_cell_tokens, batch, use_reentrant=False
         )
 
+        # replicate the deterministic local-assimilation output once per noise-injected member
+        # right before global assimilation (member-major along batch dimension)
+        if self.num_noise_members > 1:
+            tokens_global = tokens_global.repeat(self.num_noise_members, 1, 1)
+
         tokens_global = self._checkpoint(
             self.ae_global_engine,
             tokens_global,
@@ -320,6 +339,17 @@ class EncoderModule(torch.nn.Module):
         parameters (`model_params.params_for(level)`). The latent cascade then exchanges
         information between adjacent levels.
         """
+        fourier_field = None
+        if (
+            self.ae_global_engine.noise_injector is not None
+            and self.ae_global_engine.noise_injector.noise_type == "fourier"
+            and self._share_noise_across_levels
+        ):
+            rs = batch.get_num_source_steps() * len(batch)
+            fourier_field = self.ae_global_engine.noise_injector.sample_fourier_field(
+                self.num_noise_members * rs, batch.get_device()
+            )
+
         tokens_by_level, posteriors_by_level = {}, {}
         for lvl in self.domain_pyramid.levels:
             mp_l = model_params.params_for(lvl)
@@ -344,10 +374,14 @@ class EncoderModule(torch.nn.Module):
                 use_reentrant=False,
             )
 
+            if self.num_noise_members > 1:
+                tokens_global = tokens_global.repeat(self.num_noise_members, 1, 1)
+
             tokens_global = self._checkpoint(
                 ae_global_l,
                 tokens_global,
                 coords=mp_l.rope_coords,
+                fourier_field=fourier_field,
                 use_reentrant=False,
             )
             tokens_by_level[lvl] = tokens_global
