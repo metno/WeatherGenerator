@@ -58,7 +58,7 @@ _DECODER_PREFIXES = ("embed_target_coords.", "target_token_engines.", "pred_head
 
 def _checkpoint_path(cf: Config, run_id: str, mini_epoch: int | None) -> Path:
     model_path = cf.get("model_path", None)
-    path_run = Path(model_path if model_path else get_path_model(run_id=run_id)) / run_id
+    path_run = Path(model_path) / run_id if model_path else Path(get_path_model(run_id=run_id))
     tag = f"chkpt{mini_epoch:05d}" if mini_epoch is not None and mini_epoch != -1 else "latest"
     return path_run / f"{run_id}_{tag}.chkpt"
 
