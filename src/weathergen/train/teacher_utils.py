@@ -145,7 +145,9 @@ def load_encoder_from_checkpoint(
     encode (the teacher is built on a subset of the run's streams). Shape mismatches raise
     in load_state_dict. Moves the model to the given device afterwards.
     """
-    path_run = Path(cf.get("model_path", get_path_model(run_id=teacher_run_id))) / teacher_run_id
+    model_path = cf.get("model_path", None)
+    base = Path(model_path) if model_path else Path(get_path_model(run_id=teacher_run_id))
+    path_run = base if base.name == teacher_run_id else base / teacher_run_id
     mini_epoch_id = (
         f"chkpt{teacher_mini_epoch:05d}"
         if teacher_mini_epoch is not None and teacher_mini_epoch != -1
