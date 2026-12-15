@@ -28,7 +28,7 @@ from weathergen.datasets.utils import healpix_verts_rots, r3tos2
 from weathergen.model.encoder import EncoderModule
 from weathergen.model.forecast_diag import ForecastLatentDiag
 from weathergen.model.latent_cascade import LatentCascade
-from weathergen.model.stochastic import NeighbourAttention
+from weathergen.model.stochastic import NeighbourAttention, PointNoise
 from weathergen.utils.step_timer import get_step_timer
 from weathergen.model.positional_encoding import dec_rope_frame, dec_rope_project
 from weathergen.model.engines import (
@@ -179,6 +179,11 @@ def _reinit_parameter(modules: dict[str, nn.Module], key: str, done_owners: set)
         elif isinstance(anc, _CrossAttn):
             if owner is anc.o_proj:
                 nn.init.zeros_(owner.weight)
+        elif isinstance(anc, PointNoise):
+            if owner is anc.lin2:
+                nn.init.zeros_(owner.weight)
+                if owner.bias is not None:
+                    nn.init.zeros_(owner.bias)
     return True
 
 
@@ -963,6 +968,20 @@ class Model(torch.nn.Module):
                         stream_name=stream_name,
                     )
 
+        # point noise (stochastic.point_noise): needs the query width of the listed streams
+        _ln = getattr(self, "latent_noise", None)
+        if _ln is not None and _ln.point_noise_cfg is not None:
+            _pn_streams = [str(v) for v in _ln.point_noise_cfg.get("streams", ["CARRA2"])]
+            _dims = {
+                int(self.streams[sn]["embed_target_coords"]["dim_embed"])
+                for sn in _pn_streams if sn in self.streams
+            }
+            assert len(_dims) == 1, (
+                f"stochastic.point_noise: streams {_pn_streams} must exist and share the query "
+                f"width (found {_dims})"
+            )
+            _ln.build_point_noise(_dims.pop())
+
         # Latent heads for losses
         self.latent_heads = nn.ModuleDict()
         self.latent_pre_norm = nn.LayerNorm(cf.ae_global_dim_embed)
@@ -1071,6 +1090,9 @@ class Model(torch.nn.Module):
         if getattr(self, "latent_noise", None) is not None:
             n_noise = sum(p.numel() for p in self.latent_noise.parameters() if p.requires_grad)
             print(f" Stochastic latent (noise blocks): {n_noise:,}")
+            if getattr(self.latent_noise, "point_noise", None) is not None:
+                n_pn = sum(p.numel() for p in self.latent_noise.point_noise.parameters())
+                print(f"   of which point noise: {n_pn:,}")
         print(" coordinate embedding, prediction networks and prediction heads:")
         zps = zip(
             self.streams.keys(),
@@ -2352,6 +2374,21 @@ class Model(torch.nn.Module):
                     ]
                 )
                 tcs_lens = torch.cat([torch.zeros(1, dtype=torch.int32, device=tcls.device), tcls])
+
+                # stochastic.point_noise: per-point noise of the current member, added to the
+                # query (zero-initialised network -> no change at initialisation)
+                _ln = getattr(self, "latent_noise", None)
+                if _ln is not None and _ln.point_noise is not None:
+                    _lvl_pn = getattr(self.encoder, "stream_encode_level", {}).get(
+                        stream_name, _finest
+                    )
+                    if _lvl_pn == _ln.level:
+                        _term = _ln.point_term(
+                            stream_name, t_coords_full, tcs_lens, batch_size,
+                            self.domain_pyramid.domain(_lvl_pn),
+                        )
+                        if _term is not None:
+                            tc_tokens = tc_tokens + _term.to(tc_tokens.dtype)
 
                 # Target cells of this stream live at its ENCODE level (that is the
                 # level it was tokenized at, so tcs_lens has one entry per cell of
