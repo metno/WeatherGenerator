@@ -10,6 +10,9 @@
 """Unit tests for continuous target coordinates (PR #3116 schema) and radial-window decoding."""
 
 import math
+import sys
+from types import ModuleType
+from unittest.mock import patch
 
 import astropy_healpix as hp
 import numpy as np
@@ -23,10 +26,23 @@ from weathergen.datasets.tokenizer_utils import (  # noqa: E402
     get_target_coords_local,
 )
 from weathergen.datasets.utils import healpix_verts_rots  # noqa: E402
-from weathergen.model.attention import (  # noqa: E402
-    MultiCrossAttentionHeadVarlen,
-    compute_radial_window,
-)
+
+try:
+    import flash_attn  # noqa: F401
+except ImportError:
+    _flash_attn_stub = ModuleType("flash_attn")
+    _flash_attn_stub.flash_attn_func = None
+    _flash_attn_stub.flash_attn_varlen_func = None
+    with patch.dict(sys.modules, {"flash_attn": _flash_attn_stub}):
+        from weathergen.model.attention import (
+            MultiCrossAttentionHeadVarlen,
+            compute_radial_window,
+        )
+else:
+    from weathergen.model.attention import (
+        MultiCrossAttentionHeadVarlen,
+        compute_radial_window,
+    )
 
 
 def _dummy_tokenizer_tables(hl: int = 2):
@@ -353,3 +369,67 @@ def test_radial_cross_attention_longitude_equivariant():
         p_r3=p_r3 @ rot_z.T,
     )
     assert torch.allclose(out0, out1, atol=1e-5)
+
+
+def test_radial_cross_attention_chunked_checkpoint_gradients_match():
+    """Per-chunk checkpointing (nested under an outer block checkpoint) preserves gradients."""
+    from torch.utils.checkpoint import checkpoint
+
+    torch.manual_seed(3)
+    dim_q, dim_kv, num_heads = 16, 32, 4
+    num_seg, k_max, n_pts = 3, 9, 7
+    base_q = torch.randn(n_pts, dim_q)
+    base_kv = torch.randn(num_seg * k_max, dim_kv)
+    kv_centres = torch.randn(num_seg, k_max, 3)
+    kv_centres = kv_centres / kv_centres.norm(dim=-1, keepdim=True)
+    kv_radii = torch.full((num_seg, k_max), 1.5, dtype=torch.float32)
+    kv_valid = torch.ones((num_seg, k_max), dtype=torch.bool)
+    seg_of_pt = torch.tensor([0, 0, 1, 1, 1, 2, 2], dtype=torch.long)
+    p_r3 = kv_centres[seg_of_pt, 0] + 0.05 * torch.randn(n_pts, 3)
+    p_r3 = p_r3 / p_r3.norm(dim=-1, keepdim=True)
+
+    attn = MultiCrossAttentionHeadVarlen(
+        dim_embed_q=dim_q,
+        dim_embed_kv=dim_kv,
+        num_heads=num_heads,
+        with_flash=False,
+        attention_dtype=torch.float32,
+        radial_window="wendland",
+        radial_rel_pos=True,
+        radial_chunk_size=1024,
+    )
+
+    def _run(chunk_size: int):
+        attn.radial_chunk_size = chunk_size
+        attn.zero_grad(set_to_none=True)
+        xq = base_q.clone().requires_grad_(True)
+        xkv = base_kv.clone().requires_grad_(True)
+        out = checkpoint(
+            attn,
+            xq,
+            xkv,
+            None,
+            None,
+            None,
+            kv_centres,
+            kv_radii,
+            kv_valid,
+            seg_of_pt,
+            p_r3,
+            use_reentrant=False,
+        )
+        out.square().sum().backward()
+        p_grads = {
+            name: p.grad.clone() for name, p in attn.named_parameters() if p.grad is not None
+        }
+        return out.detach(), xq.grad.clone(), xkv.grad.clone(), p_grads
+
+    out_full, gq_full, gkv_full, gp_full = _run(chunk_size=1024)
+    out_ckpt, gq_ckpt, gkv_ckpt, gp_ckpt = _run(chunk_size=2)
+
+    assert torch.allclose(out_full, out_ckpt, atol=1e-6)
+    assert torch.allclose(gq_full, gq_ckpt, atol=1e-5)
+    assert torch.allclose(gkv_full, gkv_ckpt, atol=1e-5)
+    assert gp_full.keys() == gp_ckpt.keys()
+    for name in gp_full:
+        assert torch.allclose(gp_full[name], gp_ckpt[name], atol=1e-5), name

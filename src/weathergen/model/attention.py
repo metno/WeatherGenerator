@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 from flash_attn import flash_attn_func, flash_attn_varlen_func
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+from torch.utils.checkpoint import checkpoint
 
 from weathergen.model.norms import AdaLayerNorm, RMSNorm
 from weathergen.model.positional_encoding import rotary_pos_emb_2d
@@ -435,6 +436,72 @@ class MultiCrossAttentionHeadVarlen(torch.nn.Module):
         if self.radial_window is None:
             assert with_flash, "Only flash attention supported at the moment"
 
+    def _radial_chunk(
+        self,
+        q_c: torch.Tensor,
+        ks_seg: torch.Tensor,
+        vs_seg: torch.Tensor,
+        seg: torch.Tensor,
+        p: torch.Tensor,
+        kv_centres: torch.Tensor,
+        kv_radii: torch.Tensor,
+        kv_valid: torch.Tensor,
+        scale: float,
+        dropout_rate: float,
+    ) -> torch.Tensor:
+        c = kv_centres[seg]
+        rad = kv_radii[seg]
+        valid = kv_valid[seg]
+
+        # Geometry in fp32 even under bf16 autocast (bf16 rounding ~25 km at hl8)
+        with torch.autocast(device_type=p.device.type, enabled=False):
+            diff = p.float().unsqueeze(1) - c.float()  # (C, K, 3)
+            dist = torch.linalg.norm(diff, dim=-1)  # (C, K)
+            rad_safe = rad.float().clamp(min=1e-8)
+            r_over_rad = dist / rad_safe
+            w = compute_radial_window(r_over_rad, self.radial_window)
+
+            active = valid & (dist < rad_safe)
+            has_active = active.any(dim=-1, keepdim=True)
+            if not has_active.all():
+                nearest = torch.where(valid, dist, torch.full_like(dist, float("inf"))).argmin(
+                    dim=-1, keepdim=True
+                )
+                fallback = torch.zeros_like(active).scatter_(1, nearest, True)
+                active = torch.where(has_active, active, fallback)
+                w = torch.where(
+                    has_active,
+                    w,
+                    torch.where(fallback, torch.ones_like(w), torch.zeros_like(w)),
+                )
+            log_w = torch.where(
+                active,
+                torch.log(w.clamp(min=1e-12)),
+                torch.full_like(w, float("-inf")),
+            )
+
+        k_c = ks_seg[seg]
+        v_c = vs_seg[seg]
+        logits = torch.einsum("chd,ckhd->chk", q_c.float(), k_c.float()) * scale
+        if self.softcap > 0.0:
+            logits = self.softcap * torch.tanh(logits / self.softcap)
+
+        if self.rel_pos_bias is not None:
+            with torch.autocast(device_type=p.device.type, enabled=False):
+                rel_in = _local_tangent_rel_pos(p, c, rad_safe, r_over_rad)
+            bias = (
+                self.rel_pos_bias(rel_in.to(self.rel_pos_bias[0].weight.dtype))
+                .float()
+                .transpose(1, 2)
+            )
+            logits = logits + bias
+
+        logits = logits + log_w.unsqueeze(1)
+        attn = torch.softmax(logits, dim=-1)
+        if dropout_rate > 0.0:
+            attn = F.dropout(attn, p=dropout_rate, training=True)
+        return torch.einsum("chk,ckhd->chd", attn.to(v_c.dtype), v_c)
+
     def _forward_radial(
         self,
         qs: torch.Tensor,
@@ -456,63 +523,42 @@ class MultiCrossAttentionHeadVarlen(torch.nn.Module):
         scale = 1.0 / math.sqrt(self.dim_head_proj)
         outs_chunks = []
 
+        # Checkpoint each chunk when autograd is enabled (e.g. during recomputation of an outer
+        # block checkpoint) so gathered per-point K/V and logits do not accumulate across chunks.
+        use_ckpt = torch.is_grad_enabled() and n_pts > self.radial_chunk_size
         for i0 in range(0, n_pts, self.radial_chunk_size):
             i1 = min(i0 + self.radial_chunk_size, n_pts)
+            q_c = qs[i0:i1]
             seg = seg_of_pt[i0:i1]
             p = p_r3[i0:i1]
-            c = kv_centres[seg]
-            rad = kv_radii[seg]
-            valid = kv_valid[seg]
-
-            # Geometry in fp32 even under bf16 autocast (bf16 rounding ~25 km at hl8)
-            with torch.autocast(device_type=p.device.type, enabled=False):
-                diff = p.float().unsqueeze(1) - c.float()  # (C, K, 3)
-                dist = torch.linalg.norm(diff, dim=-1)  # (C, K)
-                rad_safe = rad.float().clamp(min=1e-8)
-                r_over_rad = dist / rad_safe
-                w = compute_radial_window(r_over_rad, self.radial_window)
-
-                active = valid & (dist < rad_safe)
-                has_active = active.any(dim=-1, keepdim=True)
-                if not has_active.all():
-                    nearest = torch.where(valid, dist, torch.full_like(dist, float("inf"))).argmin(
-                        dim=-1, keepdim=True
-                    )
-                    fallback = torch.zeros_like(active).scatter_(1, nearest, True)
-                    active = torch.where(has_active, active, fallback)
-                    w = torch.where(
-                        has_active,
-                        w,
-                        torch.where(fallback, torch.ones_like(w), torch.zeros_like(w)),
-                    )
-                log_w = torch.where(
-                    active,
-                    torch.log(w.clamp(min=1e-12)),
-                    torch.full_like(w, float("-inf")),
+            if use_ckpt:
+                out_c = checkpoint(
+                    self._radial_chunk,
+                    q_c,
+                    ks_seg,
+                    vs_seg,
+                    seg,
+                    p,
+                    kv_centres,
+                    kv_radii,
+                    kv_valid,
+                    scale,
+                    dropout_rate,
+                    use_reentrant=False,
                 )
-
-            q_c = qs[i0:i1]
-            k_c = ks_seg[seg]
-            v_c = vs_seg[seg]
-            logits = torch.einsum("chd,ckhd->chk", q_c.float(), k_c.float()) * scale
-            if self.softcap > 0.0:
-                logits = self.softcap * torch.tanh(logits / self.softcap)
-
-            if self.rel_pos_bias is not None:
-                with torch.autocast(device_type=p.device.type, enabled=False):
-                    rel_in = _local_tangent_rel_pos(p, c, rad_safe, r_over_rad)
-                bias = (
-                    self.rel_pos_bias(rel_in.to(self.rel_pos_bias[0].weight.dtype))
-                    .float()
-                    .transpose(1, 2)
+            else:
+                out_c = self._radial_chunk(
+                    q_c,
+                    ks_seg,
+                    vs_seg,
+                    seg,
+                    p,
+                    kv_centres,
+                    kv_radii,
+                    kv_valid,
+                    scale,
+                    dropout_rate,
                 )
-                logits = logits + bias
-
-            logits = logits + log_w.unsqueeze(1)
-            attn = torch.softmax(logits, dim=-1)
-            if dropout_rate > 0.0:
-                attn = F.dropout(attn, p=dropout_rate, training=True)
-            out_c = torch.einsum("chk,ckhd->chd", attn.to(v_c.dtype), v_c)
             outs_chunks.append(out_c)
 
         return torch.cat(outs_chunks, dim=0)
